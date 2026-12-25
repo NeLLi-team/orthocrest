@@ -1,8 +1,11 @@
 #include "common.hpp"
 #include <algorithm>
+#include <bit>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 #ifdef __AVX2__
 #include <immintrin.h>
 #endif
@@ -86,13 +89,12 @@ struct Columns {
     bool same(int, int) const { return false; }
 };
 
-// The traceback uses only H. Prefer diagonal, then the shortest gap, then vertical.
-template<class Scores, class Cell>
-AlignDetail recover(const Scores& sub, Cell cell, int m, int n, int i, int j,
-                    int band, int diag, bool& edge, bool trace) {
+template<class Scores, class Step>
+AlignDetail walk(const Scores& sub, Step step, int m, int n, int i, int j, int score,
+                 int band, int diag, bool& edge, bool trace) {
     AlignDetail a;
     if (i < 0 || j < 0) return a;
-    a.score = cell(i,j);
+    a.score = score;
     a.xe = i+1;
     a.ye = j+1;
     int xend = i+1, yend = j+1;
@@ -100,9 +102,11 @@ AlignDetail recover(const Scores& sub, Cell cell, int m, int n, int i, int j,
         a.mask_x |= compute_footprint_mask(i+1,xend,m);
         a.mask_y |= compute_footprint_mask(j+1,yend,n);
     };
-    while (int h = cell(i,j)) {
+    while (i >= 0 && j >= 0) {
+        int move = step(i,j);
+        if (move == INT_MAX) break;
         if (band && std::abs(j-i-diag) >= band-3) edge = true;
-        if (h == cell(i-1,j-1)+sub(i,j)) {
+        if (!move) {
             a.raw_score += sub.raw(i,j);
             ++a.aligned_len;
             a.identical += sub.same(i,j);
@@ -111,14 +115,9 @@ AlignDetail recover(const Scores& sub, Cell cell, int m, int n, int i, int j,
             --j;
         } else {
             mark();
-            for (int k = 1; ; ++k) {
-                int cost = GAP_OPEN+k*GAP_EXT;
-                if (cell(i-k,j) == h+cost) i -= k;
-                else if (cell(i,j-k) == h+cost) j -= k;
-                else continue;
-                a.raw_score -= cost;
-                break;
-            }
+            if (move > 0) i -= move;
+            else j += move;
+            a.raw_score -= GAP_OPEN+std::abs(move)*GAP_EXT;
             xend = i+1;
             yend = j+1;
         }
@@ -130,11 +129,35 @@ AlignDetail recover(const Scores& sub, Cell cell, int m, int n, int i, int j,
     return a;
 }
 
-template<class Scores>
-AlignDetail scalar(const Scores& sub, int m, int n, int band, int diag, bool& edge, bool trace) {
+// Prefer diagonal, then the shortest gap, then vertical.
+template<class Scores, class Cell>
+AlignDetail recover(const Scores& sub, Cell cell, int m, int n, int i, int j,
+                    int band, int diag, bool& edge, bool trace) {
+    auto step = [&](int x, int y) {
+        int h = cell(x,y);
+        if (!h) return INT_MAX;
+        if (h == cell(x-1,y-1)+sub(x,y)) return 0;
+        // Finish looking left before visiting older rows. Interleaving the
+        // two scans would repeatedly replay the current row for long gaps.
+        int left = INT_MAX;
+        for (int k = 1; k <= y; ++k) {
+            int score = cell(x,y-k);
+            if (score == h+GAP_OPEN+k*GAP_EXT) { left = k; break; }
+            // Any longer optimal gap would have scored at least this
+            // much on the way through the current cell.
+            if (score < h+k*GAP_EXT) break;
+        }
+        for (int k = 1; k <= x && k <= left; ++k)
+            if (cell(x-k,y) == h+GAP_OPEN+k*GAP_EXT) return k;
+        return -left;
+    };
+    return walk(sub,step,m,n,i,j,i < 0 ? 0 : cell(i,j),band,diag,edge,trace);
+}
+
+AlignDetail banded_scalar(const Pair& sub, int m, int n, int band, int diag, bool& edge) {
     if (!m || !n) return {};
-    int width = band ? 2*band+1 : n, pitch = width+2;
-    auto left = [=](int i) { return band ? i+diag-band : 0; };
+    int width = 2*band+1, pitch = width+2;
+    auto left = [=](int i) { return i+diag-band; };
     // For long alignments save H and F at block boundaries. Replay a block
     // only if the traceback enters it, using O(width * sqrt(m)) space.
     int block = size_t(pitch)*m <= 4000000 ? m : std::min(m,std::max(16,int(std::sqrt(2.*m))));
@@ -153,12 +176,12 @@ AlignDetail scalar(const Scores& sub, int m, int n, int band, int diag, bool& ed
         }
         for (int i = start; i < std::min(m,start+block); ++i) {
             int* row = h.data()+size_t(i-start+1)*pitch+1;
-            int* prev = row-pitch+(band != 0);
+            int* prev = row-pitch+1;
             int e = 0, from = left(i);
             #pragma GCC unroll 2
             for (int k = 0; k < width; ++k) {
                 int j = from+k;
-                f[k] = std::max(prev[k]-first_gap,f[k+(band!=0)]-GAP_EXT);
+                f[k] = std::max(prev[k]-first_gap,f[k+1]-GAP_EXT);
                 if (j < 0 || j >= n) { row[k] = 0; continue; }
                 e = std::max(row[k-1]-first_gap,e-GAP_EXT);
                 int s = std::max({0,prev[k-1]+sub(i,j),e,f[k]});
@@ -179,7 +202,223 @@ AlignDetail scalar(const Scores& sub, int m, int n, int band, int diag, bool& ed
         if (i < base-1 || i >= base+block) fill(i/block*block);
         return h[size_t(i-base+1)*pitch+k+1];
     };
-    return recover(sub,cell,m,n,bi,bj,band,diag,edge,trace);
+    return recover(sub,cell,m,n,bi,bj,band,diag,edge,false);
+}
+
+// Each direction byte records all ties and both possible gap openings.
+// The no-map path uses only score rows. Keep the most recent row at each
+// radix-eight boundary so exact interval and mask recovery can replay short
+// prefixes without a directions matrix.
+enum Direction { Stop=1, Match=2, Up=4, Left=8, OpenUp=16, OpenLeft=32 };
+
+struct Peak { int score = 0, i = -1, j = -1; };
+
+template<class Scores>
+struct PlainRows {
+    static constexpr int lanes = 1;
+    struct Cell { int h, f; };
+    const Scores& sub;
+    int width;
+    int index(int j) const { return j; }
+    int get(const Cell* row, int j) const { return row[j].h; }
+
+    template<bool Trace, bool Find>
+    void fill(int i, const Cell* prev, Cell* row, uint8_t* dir, Peak& best) const {
+        int e = 0;
+        for (int j = 0; j < width; ++j) {
+            int d = (j ? prev[j-1].h : 0)+sub(i,j), f = prev[j].f;
+            int h = std::max({0,d,e,f}), open = h-first_gap;
+            row[j] = {h,std::max(open,f-GAP_EXT)};
+            if constexpr (Trace)
+                dir[j] = (!h)*Stop+(h==d)*Match+(h==f)*Up+(h==e)*Left+
+                         (open>=f-GAP_EXT)*OpenUp+(open>=e-GAP_EXT)*OpenLeft;
+            e = std::max(open,e-GAP_EXT);
+            if constexpr (Find) if (h > best.score) best = {h,i,j};
+        }
+    }
+};
+
+#ifdef __AVX2__
+struct V { __m256i v; };
+
+inline __m256i shift_lane(__m256i v) {
+    return _mm256_alignr_epi8(v,_mm256_permute2x128_si256(v,v,0x08),14);
+}
+
+// Stripes store columns k, k+width, ... in one register. Only horizontal
+// gaps can cross a stripe boundary after the diagonal has been shifted.
+template<class Scores>
+struct Stripes {
+    static constexpr int lanes = 16;
+    struct Cell { __m256i h, f; };
+    const Scores& sub;
+    int width;
+    std::vector<V> table;
+    static constexpr bool pair = std::is_same_v<Scores,Pair>;
+
+    Stripes(const Scores& s, int n) : sub(s), width((n+15)/16), table(AA_ALPHABET*width) {
+        for (int a = 0; a < AA_ALPHABET; ++a) {
+            for (int k = 0; k < width; ++k) {
+                alignas(32) int16_t v[16];
+                for (int l = 0; l < 16; ++l) {
+                    int j = l*width+k;
+                    if (j >= n) v[l] = -16384;
+                    else if constexpr (pair) {
+                        int b = s.bias ? s.cb[j] : 0;
+                        v[l] = 512*BLOSUM62[a][s.b[j]]+256+129*b;
+                    } else v[l] = s.p.scores[size_t(j)*AA_ALPHABET+a];
+                }
+                table[a*width+k].v = _mm256_load_si256((const __m256i*)v);
+            }
+        }
+    }
+
+    int index(int j) const { return j%width*16+j/width; }
+    int get(const Cell* row, int j) const {
+        int16_t h;
+        std::memcpy(&h,reinterpret_cast<const char*>(&row[j%width].h)+2*(j/width),2);
+        return h;
+    }
+
+    template<bool Trace, bool Find>
+    void fill(int i, const Cell* prev, Cell* row, uint8_t* dir, Peak& best) const {
+        const auto zero = _mm256_setzero_si256();
+        const auto gap = _mm256_set1_epi16(first_gap), ext = _mm256_set1_epi16(GAP_EXT);
+        const V* p;
+        auto bias = zero;
+        if constexpr (pair) {
+            p = table.data()+sub.a[i]*width;
+            if (sub.bias) bias = _mm256_set1_epi16(129*sub.ca[i]);
+        } else p = table.data()+sub.seq[i]*width;
+        auto high = zero, e = zero;
+        auto first = shift_lane(prev[width-1].h), diag = first;
+        auto substitution = [&](int k) {
+            if constexpr (pair) return _mm256_srai_epi16(_mm256_add_epi16(p[k].v,bias),9);
+            else return p[k].v;
+        };
+        for (int k = 0; k < width; ++k) {
+            auto d = _mm256_adds_epi16(diag,substitution(k)), f = prev[k].f;
+            diag = prev[k].h;
+            auto h = _mm256_max_epi16(d,_mm256_max_epi16(e,f));
+            auto open = _mm256_subs_epu16(h,gap);
+            row[k] = {h,_mm256_max_epi16(open,_mm256_subs_epu16(f,ext))};
+            if constexpr (Find) high = _mm256_max_epi16(h,high);
+            e = _mm256_max_epi16(open,_mm256_subs_epu16(e,ext));
+        }
+        // Crossing a complete stripe costs width extensions. A carried
+        // horizontal gap can never set a new maximum in this row.
+        auto stride = _mm256_set1_epi16(std::min(INT16_MAX,width*GAP_EXT));
+        e = shift_lane(e);
+        for (;;) {
+            auto next = _mm256_max_epi16(e,shift_lane(_mm256_subs_epu16(e,stride)));
+            if (_mm256_movemask_epi8(_mm256_cmpeq_epi16(next,e)) == -1) break;
+            e = next;
+        }
+        diag = first;
+        for (int k = 0; k < width; ++k) {
+            auto h = _mm256_max_epi16(row[k].h,e);
+            auto open = _mm256_subs_epu16(h,gap);
+            auto up = _mm256_max_epi16(open,row[k].f);
+            row[k] = {h,up};
+            auto ext_e = _mm256_subs_epu16(e,ext);
+            if constexpr (Trace) {
+                auto flag = [](__m256i x, __m256i y, int bit) {
+                    return _mm256_and_si256(_mm256_cmpeq_epi16(x,y),_mm256_set1_epi16(bit));
+                };
+                auto d = _mm256_adds_epi16(diag,substitution(k));
+                auto flags = flag(h,zero,Stop) | flag(h,d,Match) | flag(h,prev[k].f,Up) |
+                             flag(h,e,Left) | flag(open,up,OpenUp);
+                e = _mm256_max_epi16(ext_e,open);
+                flags |= flag(open,e,OpenLeft);
+                diag = prev[k].h;
+                auto packed = _mm_packus_epi16(_mm256_castsi256_si128(flags),_mm256_extracti128_si256(flags,1));
+                _mm_storeu_si128((__m128i*)(dir+k*16),packed);
+            } else {
+                if (!_mm256_movemask_epi8(_mm256_cmpgt_epi16(ext_e,open))) break;
+                e = ext_e;
+            }
+        }
+        if constexpr (Find) {
+            if (!_mm256_movemask_epi8(_mm256_cmpgt_epi16(high,_mm256_set1_epi16(best.score)))) return;
+            auto v = _mm_max_epi16(_mm256_castsi256_si128(high),_mm256_extracti128_si256(high,1));
+            v = _mm_max_epi16(v,_mm_srli_si128(v,8));
+            v = _mm_max_epi16(v,_mm_srli_si128(v,4));
+            v = _mm_max_epi16(v,_mm_srli_si128(v,2));
+            int h = _mm_extract_epi16(v,0);
+            int lane = std::countr_zero(unsigned(_mm256_movemask_epi8(_mm256_cmpeq_epi16(high,_mm256_set1_epi16(h)))))/2;
+            int j = lane*width;
+            while (get(row,j) != h) ++j;
+            best = {h,i,j};
+        }
+    }
+};
+#endif
+
+template<bool Trace, class Rows>
+AlignDetail align_rows(const Rows& r, int m, int n, bool trace) {
+    using Cell = typename Rows::Cell;
+    constexpr int lanes = Rows::lanes;
+    const size_t pitch = size_t(r.width)*lanes;
+    int slots = Trace ? 2 : 1+7*((std::bit_width(unsigned(m))+2)/3);
+    std::vector<Cell> rows(size_t(r.width)*slots);
+    std::vector<uint8_t> directions(Trace ? pitch*m : 0);
+    int saved[1+7*((std::numeric_limits<int>::digits+2)/3)]{};
+    Peak best;
+    auto slot = [](int end) {
+        if (!end) return 0;
+        int level = std::countr_zero(unsigned(end))/3;
+        return 7*level+((end>>(3*level))&7);
+    };
+    auto row = [&](int end) { return rows.data()+size_t(Trace ? end%2 : slot(end))*r.width; };
+    for (int i = 0; i < m; ++i) {
+        r.template fill<Trace,true>(i,row(i),row(i+1),Trace ? directions.data()+pitch*i : nullptr,best);
+        if constexpr (!Trace) saved[slot(i+1)] = i+1;
+    }
+    if constexpr (lanes > 1)
+        if (best.score == INT16_MAX) return align_rows<Trace>(PlainRows{r.sub,n},m,n,trace);
+    bool edge = false;
+    if constexpr (Trace) {
+        auto at = [&](int i, int j) { return directions[pitch*i+r.index(j)]; };
+        auto step = [&](int i, int j) {
+            int bits = at(i,j);
+            if (bits & Stop) return INT_MAX;
+            if (bits & Match) return 0;
+            for (int k = 1; ; ++k) {
+                if ((bits & Up) && (at(i-k,j) & OpenUp)) return k;
+                if ((bits & Left) && (at(i,j-k) & OpenLeft)) return -k;
+            }
+        };
+        return walk(r.sub,step,m,n,best.i,best.j,best.score,0,0,edge,true);
+    } else {
+        auto cell = [&](int i, int j) {
+            if (i < 0 || j < 0) return 0;
+            int end = i+1;
+            if (saved[slot(end)] != end) {
+                int start = 0;
+                for (int l = 1; l < slots; ++l) if (saved[l] <= end) start = std::max(start,saved[l]);
+                for (int k = start; k < end; ++k) {
+                    r.template fill<false,false>(k,row(k),row(k+1),nullptr,best);
+                    saved[slot(k+1)] = k+1;
+                }
+            }
+            return r.get(row(end),j);
+        };
+        return recover(r.sub,cell,m,n,best.i,best.j,0,0,edge,trace);
+    }
+}
+
+template<class Scores>
+AlignDetail exact(const Scores& sub, int m, int n, bool trace) {
+    if (!m || !n) return {};
+    auto run = [&](const auto& r) {
+        if (trace && uint64_t(m)*n <= 64000000)
+            return align_rows<true>(r,m,n,trace);
+        return align_rows<false>(r,m,n,trace);
+    };
+#ifdef __AVX2__
+    if (n >= 16) return run(Stripes(sub,n));
+#endif
+    return run(PlainRows{sub,n});
 }
 }
 
@@ -192,14 +431,12 @@ AlignDetail align_pair_exact(const Dataset& d, uint32_t x, uint32_t y, bool bias
         for (auto& p : a.trace) std::swap(p.first,p.second);
         return a;
     }
-    bool edge = false;
-    return scalar(Pair(d,x,y,bias),d.proteins[x].length,d.proteins[y].length,0,0,edge,trace);
+    return exact(Pair(d,x,y,bias),d.proteins[x].length,d.proteins[y].length,trace);
 }
 
 ProfileHit align_seq_to_profile(const Dataset& d, uint32_t pid, const Profile& prof, uint64_t db, bool trace) {
     auto& p = d.proteins[pid];
-    bool edge = false;
-    auto a = scalar(Columns{d.seq_pool.data()+p.offset,prof},p.length,prof.length,0,0,edge,trace);
+    auto a = exact(Columns{d.seq_pool.data()+p.offset,prof},p.length,prof.length,trace);
     ProfileHit hit;
     hit.score = a.score;
     hit.evalue = compute_evalue(a.score,prof.length,db);
@@ -219,7 +456,6 @@ ProfileHit align_seq_to_profile(const Dataset& d, uint32_t pid, const Profile& p
 namespace detail {
 #ifdef __AVX2__
 namespace {
-struct V { __m256i v; };
 struct Table {
     alignas(16) int8_t row[21][32];
     Table() {
@@ -228,103 +464,74 @@ struct Table {
     }
 };
 
-// Each lane follows one target. Shift the targets by their seed diagonals
-// before scoring so a band moves right by exactly one column per row.
-template<bool Banded, bool Trace>
+// Each lane follows one target. Padding is represented by the reserved
+// negative entry in the second shuffle table, never by a real residue.
+struct TargetColumn {
+    __m128i lo, hi;
+    __m256i bias;
+};
+
 void lanes(const Dataset& d, uint32_t x, const uint32_t* ys, const int* diag, int count,
-           int band, const int* cut, AlignDetail* out, bool* edge) {
+           int band, AlignDetail* out, bool* edge) {
     static const Table table;
     const auto& q = d.proteins[x];
     int m = q.length, width = 2*band+1;
-    if (!Banded) {
-        width = 0;
-        for (int l = 0; l < count; ++l) width = std::max(width,int(d.proteins[ys[l]].length));
-    }
-    if (!m || !width) return;
-    int cols = Banded ? m+width-1 : width, pitch = width+2;
-    thread_local std::vector<V> storage;
-    size_t work = size_t(pitch)*(Trace ? m+1 : 2);
-    size_t size = size_t(cols)*21 + pitch + work;
-    if (storage.size() < size) storage.resize(size);
-    auto profile = storage.data(), f = profile+21*cols, h = f+pitch;
-    uint32_t offset[16]{};
     int lengths[16]{}, start[16]{};
+    uint32_t offset[16]{};
+    int begin = m, end = 0;
     for (int l = 0; l < count; ++l) {
         const auto& p = d.proteins[ys[l]];
         offset[l] = p.offset;
         lengths[l] = p.length;
-        start[l] = Banded ? diag[l]-band : 0;
+        start[l] = diag[l]-band;
+        begin = std::min(begin,std::max(0,-diag[l]-band));
+        end = std::max(end,std::min(m,lengths[l]-start[l]));
     }
+    if (begin >= end) return;
+    int cols = end-begin+width-1;
+    thread_local std::vector<TargetColumn> target;
+    thread_local std::vector<V> storage;
+    size_t size = size_t(end-begin+2)*width+1;
+    if (storage.size() < size) storage.resize(size);
+    if (int(target.size()) < cols) target.resize(cols);
+    auto f = storage.data(), h = f+width+1;
     for (int k = 0; k < cols; ++k) {
         alignas(16) uint8_t aa[16];
         alignas(16) int8_t c[16];
         for (int l = 0; l < 16; ++l) {
-            int j = k+start[l];
+            int j = k+begin+start[l];
             if (unsigned(j) < unsigned(lengths[l])) {
                 aa[l] = d.seq_pool[offset[l]+j];
                 c[l] = d.comp_bias_pool[offset[l]+j];
             } else { aa[l] = 31; c[l] = 0; }
         }
-        __m128i key = _mm_load_si128((const __m128i*)aa);
-        __m128i high = _mm_cmpgt_epi8(key,_mm_set1_epi8(15));
+        auto key = _mm_load_si128((const __m128i*)aa);
+        auto high = _mm_cmpgt_epi8(key,_mm_set1_epi8(15));
         auto cy = _mm256_cvtepi8_epi16(_mm_load_si128((const __m128i*)c));
-        cy = _mm256_add_epi16(cy,_mm256_slli_epi16(cy,7));
-        for (int a = 0; a < 21; ++a) {
-            auto r = (const __m128i*)table.row[a];
-            auto s = _mm_blendv_epi8(_mm_shuffle_epi8(r[0],key),_mm_shuffle_epi8(r[1],key),high);
-            profile[a*cols+k].v = _mm256_add_epi16(_mm256_slli_epi16(_mm256_cvtepi8_epi16(s),7),cy);
-        }
+        target[k] = {_mm_or_si128(key,high),_mm_sub_epi8(key,_mm_set1_epi8(16)),
+                     _mm256_add_epi16(cy,_mm256_slli_epi16(cy,7))};
     }
     const auto zero = _mm256_setzero_si256();
     const auto open = _mm256_set1_epi16(first_gap), ext = _mm256_set1_epi16(GAP_EXT);
-    std::fill_n(f,2*pitch,V{zero});
-    auto best = zero, end = zero;
-    V *prev = h+1, *row = prev+pitch;
-    int i = 0;
-    if constexpr (!Trace) {
-        // Fuse two query rows in the exhaustive screen. The intermediate
-        // horizontal scores and both gap states stay in registers.
-        for (; i+1 < m; i += 2) {
-            auto p = profile+cols*d.seq_pool[q.offset+i];
-            auto r = profile+cols*d.seq_pool[q.offset+i+1];
-            auto b = _mm256_set1_epi16(129*d.comp_bias_pool[q.offset+i]);
-            auto c = _mm256_set1_epi16(129*d.comp_bias_pool[q.offset+i+1]);
-            auto e1 = zero, e2 = zero, last = zero;
-            row[-1].v = zero;
-            #pragma GCC unroll 2
-            for (int k = 0; k < width; ++k) {
-                auto s1 = _mm256_srai_epi16(_mm256_add_epi16(p[k].v,b),9);
-                auto s2 = _mm256_srai_epi16(_mm256_add_epi16(r[k].v,c),9);
-                auto d1 = _mm256_adds_epi16(prev[k-1].v,s1);
-                auto d2 = _mm256_adds_epi16(last,s2);
-                auto v = f[k].v;
-                last = _mm256_max_epi16(e1,_mm256_max_epi16(d1,v));
-                auto gap = _mm256_subs_epu16(last,open);
-                v = _mm256_max_epi16(gap,_mm256_subs_epu16(v,ext));
-                e1 = _mm256_max_epi16(gap,_mm256_subs_epu16(e1,ext));
-                auto value = _mm256_max_epi16(e2,_mm256_max_epi16(d2,v));
-                gap = _mm256_subs_epu16(value,open);
-                f[k].v = _mm256_max_epi16(gap,_mm256_subs_epu16(v,ext));
-                e2 = _mm256_max_epi16(gap,_mm256_subs_epu16(e2,ext));
-                row[k].v = value;
-                best = _mm256_max_epi16(best,_mm256_max_epi16(last,value));
-            }
-            std::swap(prev,row);
-        }
-    }
-    for (; i < m; ++i) {
-        int a = d.seq_pool[q.offset+i], c = d.comp_bias_pool[q.offset+i];
-        auto cx = _mm256_set1_epi16(129*c);
-        auto p = profile+a*cols+(Banded ? i : 0);
+    std::fill_n(f,2*width+1,V{zero});
+    auto best = zero, last = zero;
+    auto prev = h;
+    for (int i = begin; i < end; ++i) {
+        auto r = (const __m128i*)table.row[d.seq_pool[q.offset+i]];
+        auto cx = _mm256_set1_epi16(129*d.comp_bias_pool[q.offset+i]);
+        auto p = target.data()+(i-begin);
         auto e = zero, high = zero;
-        row[-1].v = row[width].v = zero;
+        auto row = prev+width;
         #pragma GCC unroll 2
         for (int k = 0; k < width; ++k) {
             // For |b| < 128, floor((129*b+256)/512) rounds b/4 away from
             // zero at ties. Each local correction is bounded by 2*(11-(-4)).
-            auto s = _mm256_srai_epi16(_mm256_add_epi16(p[k].v,cx),9);
-            auto match = _mm256_adds_epi16(prev[k-1+Banded].v,s);
-            auto v = f[k+Banded].v;
+            auto raw = _mm_or_si128(_mm_shuffle_epi8(r[0],p[k].lo),_mm_shuffle_epi8(r[1],p[k].hi));
+            auto base = _mm256_slli_epi16(_mm256_cvtepi8_epi16(raw),7);
+            auto bias = _mm256_add_epi16(p[k].bias,cx);
+            auto s = _mm256_srai_epi16(_mm256_add_epi16(base,bias),9);
+            auto match = _mm256_adds_epi16(prev[k].v,s);
+            auto v = f[k+1].v;
             auto value = _mm256_max_epi16(e,_mm256_max_epi16(match,v));
             auto opened = _mm256_subs_epu16(value,open);
             f[k].v = _mm256_max_epi16(opened,_mm256_subs_epu16(v,ext));
@@ -332,59 +539,49 @@ void lanes(const Dataset& d, uint32_t x, const uint32_t* ys, const int* diag, in
             e = _mm256_max_epi16(opened,_mm256_subs_epu16(e,ext));
             high = _mm256_max_epi16(value,high);
         }
-        if (Trace) {
-            end = _mm256_blendv_epi8(end,_mm256_set1_epi16(i),_mm256_cmpgt_epi16(high,best));
-            prev = row;
-            if (i+1 < m) row += pitch;
-        } else std::swap(prev,row);
+        last = _mm256_blendv_epi8(last,_mm256_set1_epi16(i),_mm256_cmpgt_epi16(high,best));
+        prev = row;
         best = _mm256_max_epi16(best,high);
     }
     alignas(32) uint16_t scores[16], ends[16];
     _mm256_store_si256((__m256i*)scores,best);
-    _mm256_store_si256((__m256i*)ends,end);
+    _mm256_store_si256((__m256i*)ends,last);
     for (int l = 0; l < count; ++l) {
         out[l].score = scores[l];
-        if (!scores[l] || (!Trace && scores[l] < INT16_MAX)) continue;
-        if (!Banded && Trace && scores[l] < cut[l] && scores[l] < INT16_MAX) continue;
+        if (!scores[l]) continue;
         Pair sub(d,x,ys[l],true);
         if (scores[l] == INT16_MAX) {
-            out[l] = scalar(sub,m,lengths[l],band,Banded ? diag[l] : 0,edge[l],false);
+            out[l] = banded_scalar(sub,m,lengths[l],band,diag[l],edge[l]);
             continue;
         }
         auto cell = [&](int i, int j) -> int {
-            int k = j-(Banded ? i : 0)-start[l];
-            if (i < 0 || k < 0 || k >= width) return 0;
+            int k = j-i-start[l];
+            if (i < begin || k < 0 || k >= width) return 0;
             int16_t value;
-            auto p = reinterpret_cast<const char*>(&h[size_t(i+1)*pitch+k+1]);
+            auto p = reinterpret_cast<const char*>(&h[size_t(i-begin+1)*width+k]);
             std::memcpy(&value,p+l*sizeof(value),sizeof(value));
             return value;
         };
-        int i = ends[l], j = Banded ? i+start[l] : 0;
+        int i = ends[l], j = i+start[l];
         while (cell(i,j) != scores[l]) ++j;
-        out[l] = recover(sub,cell,m,lengths[l],i,j,band,Banded ? diag[l] : 0,edge[l],false);
+        out[l] = recover(sub,cell,m,lengths[l],i,j,band,diag[l],edge[l],false);
     }
 }
 }
 #endif
 
-void score_batch(const Dataset& d, uint32_t x, const uint32_t* ys, const int* diag, int count,
-                 int band, const int* cut, AlignDetail* out, bool* edge) {
+void banded_batch(const Dataset& d, uint32_t x, const uint32_t* ys, const int* diag, int count,
+                  int band, AlignDetail* out, bool* edge) {
     std::fill_n(out,count,AlignDetail{});
     std::fill_n(edge,count,false);
 #ifdef __AVX2__
-    uint64_t m = d.proteins[x].length, n = 2*band+1;
-    if (!band) for (int l = 0; l < count; ++l) n = std::max<uint64_t>(n,d.proteins[ys[l]].length);
-    if (m <= UINT16_MAX && (!cut || m*n <= 2000000)) {
-        if (band) return lanes<true,true>(d,x,ys,diag,count,band,cut,out,edge);
-        if (cut) return lanes<false,true>(d,x,ys,diag,count,band,cut,out,edge);
-        return lanes<false,false>(d,x,ys,diag,count,band,cut,out,edge);
-    }
-#else
-    (void)cut;
+    uint64_t m = d.proteins[x].length;
+    if (m <= UINT16_MAX && m*(2*band+1) <= 4000000)
+        return lanes(d,x,ys,diag,count,band,out,edge);
 #endif
     for (int l = 0; l < count; ++l)
-        out[l] = scalar(Pair(d,x,ys[l],true),d.proteins[x].length,d.proteins[ys[l]].length,
-                        band,band ? diag[l] : 0,edge[l],false);
+        out[l] = banded_scalar(Pair(d,x,ys[l],true),d.proteins[x].length,d.proteins[ys[l]].length,
+                               band,diag[l],edge[l]);
 }
 }
 }

@@ -4,20 +4,18 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <map>
 #include <numeric>
+#include <optional>
 #include <span>
 
 namespace orthocrest::s25 {
 
 inline constexpr uint32_t kNone = UINT32_MAX;
 inline constexpr float kSignificant = 1e-3f;  // E-value limit for homology evidence
-inline constexpr double kLossPrior = 0.15;    // chance that a lineage lost one whole root side
-inline constexpr double kRateSdPrior = 0.20;  // SD of ln(relative age) beyond sampling noise
-inline constexpr double kPriorWeight = 30.0;  // pseudo-observations behind both priors
-inline constexpr double kTargetF1 = 0.895;    // F1 level that sets the join threshold
-inline constexpr double kMixup = 0.10;        // chance of an exception to the expected species pattern
-inline constexpr double kAgeLimit = 1.5;      // bound on the age evidence of a single tree node
-inline constexpr uint64_t kMaxTraceCells = 64000000;  // larger alignments keep only stage 1 evidence
+inline constexpr double kRateSdPrior = 0.25;  // SD of ln(relative age) beyond sampling noise
+inline constexpr uint32_t kCopies = 8;        // copy numbers 0..7 per lineage; 7 stands for 7 or more
+inline constexpr double kRootGap = 1.5;       // roots this close to the best score count as possible
 
 // Alignments seen from their endpoints. Hits are ordered by partner rank, so the hits
 // of one protein in one species are contiguous.
@@ -60,23 +58,80 @@ struct Tree {
 // Neighbor joining on an n x n matrix. With variances, reductions weight the closer child more.
 Tree join_neighbors(uint32_t n, std::vector<double> d, std::vector<double> var = {});
 
+// Neighbors and leaf intervals of a tree. Leaves below a node are contiguous in `leaf`.
+// Directed subtree v holds the leaves below node v, and v+N holds all other leaves.
+struct Walk {
+    const Tree& t;
+    uint32_t n, N;
+    std::vector<uint32_t> parent, sibling, lo, count, leaf;
+    explicit Walk(const Tree& tree);
+    // Directed subtree on the far side of the edge above v.
+    uint32_t above(uint32_t v) const { return parent[v] == N-1 ? sibling[v] : v+N; }
+    std::array<uint32_t,2> parts(uint32_t e) const {
+        if (e < N) return t.kid[e-n];
+        return {sibling[e-N],above(parent[e-N])};
+    }
+    uint32_t leaves(uint32_t e) const { return e < N ? count[e] : n-count[e-N]; }
+    double err(uint32_t e) const { return t.err[e < N ? e : e-N]; }
+    double length(uint32_t v) const { return parent[v] == N-1 ? t.len[v]+t.len[sibling[v]] : t.len[v]; }
+};
+
+// Species tree below its root. Leaves are species, children precede parents, node 2S-2 is the root.
+struct SpeciesTree {
+    std::vector<uint32_t> up;
+    std::vector<std::array<uint32_t,2>> kid;  // of node S+i
+    std::vector<double> age;                  // 0 at the tips, 1 at the root
+    std::vector<double> reach;                // path length from the root to each species
+    std::vector<uint8_t> side;                // root side of each species, 1 or 2
+    std::vector<uint32_t> lca;                // (2S-1) x (2S-1)
+    std::vector<uint8_t> doubtful;            // the root, and every node between it and another possible root
+    std::vector<uint8_t> part;                // per species: its part of the tree below the doubtful nodes
+};
+
+// Copy numbers of one orthogroup on the species tree. A lineage that enters a branch dies out
+// with probability `lost`. Otherwise it leaves one copy with probability 1-more, and j > 1 copies
+// with probability more (1-many) many^(j-2).
+struct History {
+    uint32_t S = 0;
+    std::vector<double> lost, more;  // per species-tree node, for the branch above it
+    double many = 0.25;              // chance of each copy beyond the second
+    double old = 0.25;               // chance that a gene of the root ancestor had one more old paralog
+    std::vector<double> step;        // [node][copies below][copies above]
+    void prepare();                  // fill `step` from the rates
+    // -ln P(copy numbers | one gene in the root ancestor). Species in `open` with no copy are unknown.
+    double cost(const SpeciesTree& t, const uint8_t* copies, const uint64_t* open) const;
+};
+
 struct Calibration {
     uint32_t S = 0;
     std::vector<double> alpha, beta;    // ln score = alpha + beta * ln length, S x S
     std::vector<double> D;              // species distances, S x S
-    Tree species;
-    std::vector<double> root_variance;  // root-to-tip variance with the root above each node
-    std::vector<uint8_t> side;          // root side of each species, 1 or 2
+    Tree unrooted;
+    struct Root {
+        double score;  // -ln posterior, up to a constant
+        double place;  // distance from the node below
+    };
+    std::vector<Root> roots;            // on the edge above each node of `unrooted`
+    uint32_t root_edge = 0;             // node of `unrooted` below the species root
+    SpeciesTree species;
+    History history;
     std::vector<double> rho;            // relative evolutionary rate per rank
     double D_root = 1.0;                // mean distance across the species root
-    double sigma_rate = kRateSdPrior, q = kLossPrior;
+    double sigma_rate = kRateSdPrior;
+    double root_age = 1.0;              // typical measured age of the root in regular gene trees
 
-    void set_root(uint32_t node);
-    double age_variance(double d, double columns) const;
-    // Log-odds that a divergence predates the species root; zero at sqrt(1.5) root ages.
-    double log_odds(double d, double rate, double columns) const;
-    double age(const Context& c, uint32_t e) const;
-    double log_odds(const Context& c, uint32_t e) const;
+    void join_species();  // `unrooted` from D
+    void set_root(uint32_t edge);
+    // Sampling variance of ln(distance) over some columns.
+    double noise(double d, double columns) const;
+    double age_variance(double d, double columns) const { return sigma_rate*sigma_rate+noise(d,columns); }
+    // Log-odds that a pair of this age diverged before the species root.
+    double log_odds(double age, double variance) const;
+    double distance(const Context& c, uint32_t e) const { return std::min(3.0,double(c.aln[e].dist)); }
+    double age(const Context& c, uint32_t e, double rate) const;
+    double age(const Context& c, uint32_t e) const { return age(c,e,std::max(rho[c.rank_x(e)],rho[c.rank_y(e)])); }
+    double log_odds(const Context& c, uint32_t e, double rate) const;
+    double log_odds(const Context& c, uint32_t e) const { return log_odds(c,e,std::max(rho[c.rank_x(e)],rho[c.rank_y(e)])); }
     double normalized_score(const Context& c, uint32_t e) const;
 };
 Calibration calibrate(const Context& c);
@@ -97,8 +152,7 @@ struct Graph {
 };
 Graph build_graph(const Context& c, const Calibration& cal);
 
-// Mean-distance geometry of a tree. Directed subtree v holds the leaves below node v and
-// subtree v+N (N = 2n-1) holds all other leaves.
+// Mean-distance geometry of a tree, per directed subtree.
 struct Geometry {
     std::vector<double> left, right;  // mean height of the subtree's top node above its two parts
     std::vector<double> depth;        // mean height of that node above all leaves of the subtree
@@ -112,27 +166,10 @@ struct GeneTree {
     std::vector<double> rate, size;  // per leaf: relative rate, number of proteins
 };
 Geometry measure(const Tree& t, const std::vector<double>& d);
-uint32_t color_changes(const Tree& t, std::span<const uint8_t> color);
-double side_log_ratio(int a, int b, bool shared, double q, double err);
 double join_threshold(double l, double r);
-struct Cut { double cost = 0; uint32_t root = 0; std::vector<uint32_t> group; };
-Cut cut_tree(const GeneTree& g, const Calibration& cal);
-
-// Average-linkage groups of same-species paralogs whose mean relative age is at most 0.5, for
-// members in rank order. Ages are capped at 2, which is also the age of a pair without a
-// significant hit.
-void young_clades(const Context& c, const Calibration& cal, std::span<const uint32_t> members,
-                  std::vector<std::vector<uint32_t>>& clades);
-// Flow clustering of one connected graph; returns a label per node.
-std::vector<uint32_t> flow_clusters(const std::vector<std::vector<std::pair<uint32_t,float>>>& adj,
-                                    double inflation, int threads);
-// Stage 4: groups ranks by gene tree and refines the species root, loss rate and rate SD.
-struct Partition { std::vector<uint32_t> group, unit; };  // per rank: group, and tree that decided it
-Partition resolve_groups(const Context& c, Calibration& cal, const Graph& g);
-
-// Rows aligned to one member; keeps the columns that at least half of the members occupy.
-Profile build_profile(const Context& c, std::span<const uint32_t> members, uint32_t center);
-void rescue(const Context& c, const Calibration& cal, Partition& part);
+// Orthogroup of every leaf: the tree root and the cuts with the lowest total cost. Every join
+// needs the ln odds that `join_threshold` gives, or `odds` if set.
+std::vector<uint32_t> cut_tree(const GeneTree& g, const Calibration& cal, std::optional<double> odds = {});
 
 struct Forest {  // disjoint sets; the smallest member represents its set
     std::vector<uint32_t> up;
@@ -146,7 +183,41 @@ struct Forest {  // disjoint sets; the smallest member represents its set
         b = find(b);
         up[std::max(a,b)] = std::min(a,b);
     }
+    std::vector<uint32_t> labels() {  // consecutive set numbers in order of the smallest member
+        std::vector<uint32_t> out(up.size());
+        uint32_t sets = 0;
+        for (uint32_t x = 0; x < up.size(); ++x) out[x] = find(x) == x ? sets++ : out[find(x)];
+        return out;
+    }
 };
+
+// Average linkage on sparse similarities: `sum[x][y]` is the total similarity between the members
+// of x and y, which count `size` each. Two groups merge while their mean similarity is at least
+// `limit` and their joint size at most `largest`.
+Forest link_averages(std::vector<std::map<uint32_t,double>> sum, std::vector<double> size, double limit, double largest);
+// Average-linkage groups of same-species paralogs whose mean relative age is at most 0.5, for
+// members in rank order. Ages are capped at 2, which is also the age of a pair without a
+// significant hit.
+void young_clades(const Context& c, const Calibration& cal, std::span<const uint32_t> members,
+                  std::vector<std::vector<uint32_t>>& clades);
+// Flow clustering of one connected graph; returns a label per node.
+std::vector<uint32_t> flow_clusters(const std::vector<std::vector<std::pair<uint32_t,float>>>& adj,
+                                    double inflation, int threads);
+// Stage 4: groups ranks by gene tree and refines the species root and all rates.
+struct Partition { std::vector<uint32_t> group, unit; };  // per rank: group, and tree that decided it
+Partition resolve_groups(const Context& c, Calibration& cal, const Graph& g);
+
+struct Band {  // range of profile column minus residue; empty if low > high
+    int low = 1, high = 0;
+    bool empty() const { return low > high; }
+};
+// Local alignments of proteins to one profile, each inside its band if that is given and not
+// empty. Without an alignment, `prof_to_seq` stays empty.
+std::vector<ProfileHit> align_to_profile(const Context& c, std::span<const uint32_t> members, const Profile& prof, std::span<const Band> bands);
+// Rows aligned to one member; keeps the columns that at least half of the members occupy.
+// `bands` receives the position of every member on these columns.
+Profile build_profile(const Context& c, std::span<const uint32_t> members, uint32_t center, std::vector<Band>* bands);
+void rescue(const Context& c, const Calibration& cal, Partition& part);
 
 inline double quantile(std::vector<double>& v, double p) {
     double at = p*double(v.size()-1);
@@ -155,5 +226,8 @@ inline double quantile(std::vector<double>& v, double p) {
     double low = *k, part = at-std::floor(at);
     return part > 0 ? low+part*(*std::min_element(k+1,v.end())-low) : low;
 }
+
+double seconds();                               // wall clock
+void report(const char* stage, double& since);  // print the time since `since` and restart it
 
 }  // namespace orthocrest::s25

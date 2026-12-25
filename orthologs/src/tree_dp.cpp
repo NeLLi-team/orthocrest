@@ -1,175 +1,40 @@
-// Stage 4: draft clusters, gene trees, species-root refinement, exact root-and-cut search.
+// Stage 4: draft clusters, gene trees, alternative species roots, and the cuts between orthogroups.
 #include "stages25.hpp"
 #include <bit>
+#include <cstdio>
+#include <immintrin.h>
 #include <limits>
-#include <map>
 #include <omp.h>
 
 namespace orthocrest::s25 {
 namespace {
 constexpr double kInf = std::numeric_limits<double>::infinity();
-constexpr uint32_t kMaxLeaves = 1500;
-constexpr int kBlocks = 16;
-constexpr double kMaxDistance = 4.0;
+constexpr uint32_t kMaxLeaves = 1500;       // of a draft cluster
+constexpr double kMergedLeaves = 50;        // of a unit that joins several drafts
+constexpr double kMergeLimit = 0.65;        // mean probability of a split after the root that joins drafts
+constexpr int kReplicates = 32;             // further trees of a unit
+constexpr size_t kMaxReplicated = 200;      // leaves of a unit that gets further trees
+constexpr double kPriorWeight = 20;         // pseudo-observations behind estimated rates and ages
+constexpr double kMinShare = 0.45;          // mean share of trees that keeps two leaves together
+constexpr double kMixup = 0.10;             // chance that a tree misplaces a whole group
+constexpr double kTrust = 0.35;             // weight of copy numbers, whose model is crude, against distances
+constexpr double kBurst = 0.3;              // share of duplicated genes that only a burst such as a genome duplication reaches
+constexpr double kPull = 0.4;               // weight of the average duplication rate on branches without a burst
+constexpr size_t kMaxRoots = 3;
 using Group = std::vector<uint32_t>;
 using Neighbors = std::vector<std::vector<std::pair<uint32_t,float>>>;
-
-// Neighbors and leaf intervals of a tree. Leaves below a node are contiguous in `leaf`.
-struct Walk {
-    const Tree& t;
-    uint32_t n, N;
-    std::vector<uint32_t> parent, sibling, lo, count, leaf;
-    explicit Walk(const Tree& tree) :
-        t(tree), n(t.n), N(2*n-1), parent(t.parents()), sibling(N,kNone), lo(N), count(N,1), leaf(n) {
-        for (uint32_t v = n; v < N; ++v) {
-            auto [a,b] = t.kid[v-n];
-            count[v] = count[a]+count[b];
-            sibling[a] = b;
-            sibling[b] = a;
-        }
-        for (uint32_t v = N; v-- > n;) {
-            auto [a,b] = t.kid[v-n];
-            lo[a] = lo[v];
-            lo[b] = lo[v]+count[a];
-        }
-        for (uint32_t v = 0; v < n; ++v) leaf[lo[v]] = v;
-    }
-    // Directed subtree on the far side of the edge above v.
-    uint32_t above(uint32_t v) const { return parent[v] == N-1 ? sibling[v] : v+N; }
-    std::array<uint32_t,2> parts(uint32_t e) const {
-        if (e < N) return t.kid[e-n];
-        return {sibling[e-N],above(parent[e-N])};
-    }
-    uint32_t leaves(uint32_t e) const { return e < N ? count[e] : n-count[e-N]; }
-    double err(uint32_t e) const { return t.err[e < N ? e : e-N]; }
-};
-
-struct Sums {  // distance sums that determine every mean-distance quantity of a tree
-    std::vector<double> cross, leaf;  // per internal node between its clades; per leaf to all others
-    explicit Sums(uint32_t n) : cross(2*n-1), leaf(n) {}
-    void add(uint32_t v, uint32_t i, uint32_t j, double d) {
-        cross[v] += d;
-        leaf[i] += d;
-        leaf[j] += d;
-    }
-};
-
-// Visit every leaf pair once, together with its lowest common node.
-template<class F>
-void each_pair(const Walk& w, F&& visit) {
-    for (uint32_t v = w.n; v < w.N; ++v) {
-        auto [a,b] = w.t.kid[v-w.n];
-        for (uint32_t p = w.lo[a]; p < w.lo[a]+w.count[a]; ++p)
-            for (uint32_t q = w.lo[b]; q < w.lo[b]+w.count[b]; ++q) visit(v,w.leaf[p],w.leaf[q]);
-    }
-}
-
-Geometry geometry(const Walk& w, const Sums& s) {
-    const uint32_t n = w.n, N = w.N;
-    Geometry g{std::vector<double>(2*N),std::vector<double>(2*N),std::vector<double>(2*N),std::vector<double>(N)};
-    std::vector<double> total(s.leaf), within(N), out(N);
-    total.resize(N);
-    for (uint32_t v = 0; v < N; ++v) {
-        if (v >= n) {
-            auto [a,b] = w.t.kid[v-n];
-            total[v] = total[a]+total[b];
-            within[v] = within[a]+within[b]+s.cross[v];
-        }
-        out[v] = total[v]-2*within[v];
-        if (v < N-1) g.across[v] = out[v]/(double(w.count[v])*(n-w.count[v]));
-    }
-    auto place = [&](uint32_t e, double lr, double lp, double rp) {  // heights from three mean distances
-        auto [l,r] = w.parts(e);
-        g.left[e] = (lr+lp-rp)/2;
-        g.right[e] = (lr+rp-lp)/2;
-        g.depth[e] = (w.leaves(l)*g.left[e]+w.leaves(r)*g.right[e])/(w.leaves(l)+w.leaves(r));
-    };
-    for (uint32_t v = n; v+1 < N; ++v) {
-        auto [a,b] = w.t.kid[v-n];
-        double ca = w.count[a], cb = w.count[b], cu = n-w.count[v];
-        double ab = s.cross[v]/(ca*cb), au = (out[a]-s.cross[v])/(ca*cu), bu = (out[b]-s.cross[v])/(cb*cu);
-        place(v,ab,au,bu);
-        place(a+N,bu,ab,au);
-        place(b+N,au,ab,bu);
-    }
-    return g;
-}
 
 double edge_length(const Walk& w, const Geometry& g, uint32_t v) {
     return g.across[v]-g.depth[v]-g.depth[w.above(v)];
 }
 
-// Heights of the two sides with the root on the edge above v, as balanced as the edge allows.
-std::array<double,2> root_heights(const Walk& w, const Geometry& g, uint32_t v) {
+// Heights of the two sides with the root on the edge above v. They come as close to the ratio
+// of the expected heights as the edge allows.
+std::array<double,2> root_heights(const Walk& w, const Geometry& g, uint32_t v, double expect_v, double expect_up) {
     double span = std::max(0.0,g.across[v]);
     double low = std::max(0.0,g.depth[v]), high = span-std::max(0.0,g.depth[w.above(v)]);
-    double h = low <= high ? std::clamp(span/2,low,high) : std::clamp((low+high)/2,0.0,span);
+    double h = low <= high ? std::clamp(span*expect_v/(expect_v+expect_up),low,high) : std::clamp((low+high)/2,0.0,span);
     return {h,span-h};
-}
-
-struct Comparison {
-    int32_t score = 0, self_i = 0, self_j = 0, n = 0;
-    void add(const Comparison& o, int sign) {
-        score += sign*o.score;
-        self_i += sign*o.self_i;
-        self_j += sign*o.self_j;
-        n += sign*o.n;
-    }
-    double distance() const {
-        return std::min(kMaxDistance,double(compute_aln_distance(score,self_i,self_j,uint32_t(n))));
-    }
-};
-
-// Informative residues of all leaves in the profile columns.
-struct Rows {
-    uint32_t columns = 0;
-    std::vector<uint8_t> aa;  // one row per leaf, 20 = gap or uninformative
-    std::array<Comparison,kBlocks> compare(uint32_t i, uint32_t j) const {
-        // Each entry packs count, score + 4 and both self scores into 16-bit fields.
-        static const auto table = [] {
-            std::array<std::array<uint64_t,21>,21> t{};
-            for (int a = 0; a < 20; ++a) for (int b = 0; b < 20; ++b)
-                t[a][b] = 1u | uint64_t(BLOSUM62[a][b]+4)<<16 | uint64_t(BLOSUM62[a][a])<<32
-                        | uint64_t(BLOSUM62[b][b])<<48;
-            return t;
-        }();
-        std::array<Comparison,kBlocks> out;
-        const uint8_t *x = aa.data()+size_t(i)*columns, *y = aa.data()+size_t(j)*columns;
-        for (uint32_t b = 0; b < kBlocks; ++b) {
-            uint64_t sum = 0;
-            for (uint32_t k = b*columns/kBlocks; k < (b+1)*columns/kBlocks; ++k) sum += table[x[k]][y[k]];
-            int n = int(sum&0xffff);
-            out[b] = {int((sum>>16)&0xffff)-4*n,int((sum>>32)&0xffff),int(sum>>48),n};
-        }
-        return out;
-    }
-};
-
-// Delete-one-block jackknife over the columns. An edge is wrong with probability Phi(-length/SE).
-// Edges that rest on no resampled distance keep the prior error of 0.5.
-template<class F>
-void add_support(Tree& t, const Walk& w, const Geometry& full, F&& block_distances) {
-    std::vector<Sums> sums(kBlocks,Sums(w.n));
-    std::array<double,kBlocks> d;
-    each_pair(w,[&](uint32_t v, uint32_t i, uint32_t j) {
-        block_distances(i,j,d);
-        for (int b = 0; b < kBlocks; ++b) sums[b].add(v,i,j,d[b]);
-    });
-    std::vector<double> mean(w.N), square(w.N);
-    for (auto& s : sums) {
-        auto g = geometry(w,s);
-        for (uint32_t v = 0; v+1 < w.N; ++v) {
-            double len = edge_length(w,g,v);
-            mean[v] += len/kBlocks;
-            square[v] += len*len;
-        }
-    }
-    for (uint32_t v = w.n; v+1 < w.N; ++v) if (w.count[v] < w.n-1) {
-        double var = std::max(0.0,square[v]-kBlocks*mean[v]*mean[v])*(kBlocks-1)/kBlocks;
-        if (var < 1e-12) continue;
-        double z = std::max(0.0,edge_length(w,full,v))/std::sqrt(var);
-        t.err[v] = std::max(0.01,0.5*std::erfc(z/std::sqrt(2.0)));
-    }
 }
 
 // Tree unit: leaves are ranks; index maps a leaf rank to its position in its unit.
@@ -178,103 +43,189 @@ struct Units {
     std::vector<uint32_t> owner, index;  // per rank; owner is kNone for ranks that are not leaves
 };
 
-GeneTree grow_tree(const Context& c, const Calibration& cal, const Units& u, uint32_t unit) {
-    const auto& leaf = u.leaves[unit];
-    const uint32_t n = leaf.size();
-    GeneTree g;
-    for (auto r : leaf) {
-        g.species.push_back(c.species(r));
-        g.rate.push_back(cal.rho[r]);
+// Residues of all leaves in the profile columns, stored by column. 20 is a gap or uninformative.
+struct Columns {
+    uint32_t count = 0;
+    size_t leaves, stride;
+    std::vector<uint8_t> aa;
+    explicit Columns(size_t n) : leaves(n), stride((n+31)/32*32) {}
+
+    struct Match { uint32_t n = 0, score = 0, self = 0; };  // shared columns, score + 4 per column, both self scores
+    // Compare leaf i with all leaves in the given columns.
+    void compare(size_t i, std::span<const uint32_t> use, std::vector<Match>& out) const {
+        struct Tables { alignas(32) uint8_t score[20][32], self[20][32]; };
+        static const Tables tables = [] {
+            Tables t{};
+            for (int a = 0; a < 20; ++a) for (int b = 0; b < 20; ++b) {
+                t.score[a][b] = uint8_t(BLOSUM62[a][b]+4);
+                t.self[a][b] = uint8_t(BLOSUM62[a][a]+BLOSUM62[b][b]);
+            }
+            return t;
+        }();
+        out.assign(stride,{});
+#ifdef __AVX2__
+        auto twice = [](const uint8_t* half) { return _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(half))); };
+        for (size_t j = 0; j < stride; j += 32) {
+            for (size_t start = 0; start < use.size(); start += 2048) {
+                __m256i sum[6];  // 16-bit sums, bytes interleaved within each half
+                for (auto& x : sum) x = _mm256_setzero_si256();
+                for (size_t at = start; at < std::min(use.size(),start+2048); ++at) {
+                    const size_t k = use[at];
+                    const uint8_t a = aa[k*stride+i];
+                    if (a >= 20) continue;
+                    const __m256i key = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&aa[k*stride+j]));
+                    const __m256i low = _mm256_add_epi8(key,_mm256_set1_epi8(0x70)), high = _mm256_sub_epi8(key,_mm256_set1_epi8(16));
+                    auto add = [&](int to, __m256i x) {
+                        sum[to] = _mm256_add_epi16(sum[to],_mm256_unpacklo_epi8(x,_mm256_setzero_si256()));
+                        sum[to+1] = _mm256_add_epi16(sum[to+1],_mm256_unpackhi_epi8(x,_mm256_setzero_si256()));
+                    };
+                    auto find = [&](const uint8_t* t) { return _mm256_or_si256(_mm256_shuffle_epi8(twice(t),low),_mm256_shuffle_epi8(twice(t+16),high)); };
+                    add(0,_mm256_and_si256(_mm256_cmpgt_epi8(_mm256_set1_epi8(20),key),_mm256_set1_epi8(1)));
+                    add(2,find(tables.score[a]));
+                    add(4,find(tables.self[a]));
+                }
+                alignas(32) uint16_t v[6][16];
+                for (int x = 0; x < 6; ++x) _mm256_store_si256(reinterpret_cast<__m256i*>(v[x]),sum[x]);
+                for (size_t l = 0; l < 32; ++l) {
+                    const size_t half = l/8%2, at = l/16*8+l%8;
+                    out[j+l].n += v[half][at];
+                    out[j+l].score += v[2+half][at];
+                    out[j+l].self += v[4+half][at];
+                }
+            }
+        }
+#else
+        for (size_t k : use) if (const uint8_t a = aa[k*stride+i]; a < 20)
+            for (size_t j = 0; j < leaves; ++j) if (const uint8_t b = aa[k*stride+j]; b < 20) {
+                ++out[j].n;
+                out[j].score += tables.score[a][b];
+                out[j].self += tables.self[a][b];
+            }
+#endif
     }
-    std::vector<uint32_t> known(size_t(n)*n,kNone);  // pairwise alignments inside the unit
+};
+
+// Align all leaves to a profile of the unit.
+Columns align_leaves(const Context& c, std::span<const uint32_t> leaf, uint32_t center) {
+    Columns out(leaf.size());
+    std::vector<Band> bands;
+    Profile prof = build_profile(c,leaf,center,&bands);
+    if (prof.length < 16) return out;
+    out.count = prof.length;
+    out.aa.assign(out.count*out.stride,AA_UNKNOWN);
+    const auto hits = align_to_profile(c,leaf,prof,bands);
+    for (size_t i = 0; i < leaf.size(); ++i) {
+        const uint32_t offset = c.protein(leaf[i]).offset;
+        for (uint32_t k = 0; k < hits[i].prof_to_seq.size(); ++k)
+            if (const int at = hits[i].prof_to_seq[k]; at >= 0 && !c.ds.mask_pool[offset+at]) out.aa[k*out.stride+i] = c.ds.seq_pool[offset+at];
+    }
+    return out;
+}
+
+// Neighbor-joining trees of one unit. Distances come from the common columns of a unit profile.
+// They are rescaled to agree with the pairwise distances of stage 1, which fill in where two
+// leaves share no columns. The first tree uses all columns. Units of moderate size get further
+// trees that show what is uncertain: each takes a random half of the columns, and one in four
+// takes the stage 1 distances with random errors instead.
+std::vector<GeneTree> grow_trees(const Context& c, const Calibration& cal, const Units& u, uint32_t unit) {
+    const auto& leaf = u.leaves[unit];
+    const size_t n = leaf.size();
+    GeneTree empty;
+    std::vector<uint32_t> known(n*n,kNone);  // significant alignments inside the unit
     uint32_t center = 0;
     double best = -1;
     for (uint32_t i = 0; i < n; ++i) {
+        empty.species.push_back(c.species(leaf[i]));
+        empty.rate.push_back(cal.rho[leaf[i]]);
         double sum = 0;
         for (auto e : c.hits(leaf[i])) {
-            uint32_t p = c.partner(e,leaf[i]);
+            const uint32_t p = c.partner(e,leaf[i]);
             if (u.owner[p] != unit || !c.significant(e)) continue;
-            known[size_t(i)*n+u.index[p]] = e;
+            known[i*n+u.index[p]] = e;
             sum += cal.normalized_score(c,e);
         }
         if (sum > best) { best = sum; center = i; }
     }
-    Rows rows;
-    if (n >= 4) {
-        Profile prof = build_profile(c,leaf,center);
-        if (prof.length >= kBlocks && prof.length <= 60000) rows.columns = prof.length;
-        rows.aa.assign(size_t(n)*rows.columns,AA_UNKNOWN);
-        #pragma omp parallel for schedule(dynamic) num_threads(c.threads) if(n > 32 && !omp_in_parallel())
-        for (uint32_t i = 0; i < n; ++i) {
-            const auto& p = c.protein(leaf[i]);
-            if (!rows.columns || uint64_t(p.length)*rows.columns > kMaxTraceCells) continue;
-            auto hit = align_seq_to_profile(c.ds,p.id,prof,c.ds.total_residues,true);
-            for (uint32_t k = 0; k < hit.prof_to_seq.size(); ++k)
-                if (int at = hit.prof_to_seq[k]; at >= 0 && !c.ds.mask_pool[p.offset+at])
-                    rows.aa[size_t(i)*rows.columns+k] = c.ds.seq_pool[p.offset+at];
-        }
-    }
-
-    // Column distances, rescaled so that they agree with the calibrated pairwise distances.
-    const int enough = std::max(1,int(std::min(30u,rows.columns/2)));
-    std::vector<double> d(size_t(n)*n), var(size_t(n)*n), ratio;
-    std::vector<bool> by_column(size_t(n)*n);
-    for (uint32_t i = 0; i < n && rows.columns; ++i) for (uint32_t j = i+1; j < n; ++j) {
-        Comparison all;
-        for (auto& b : rows.compare(i,j)) all.add(b,1);
-        if (all.n < enough) continue;
-        size_t p = size_t(i)*n+j;
-        by_column[p] = true;
-        d[p] = all.distance();
-        var[p] = all.n;
-        if (known[p] != kNone && d[p] > 0.02 && c.aln[known[p]].dist > 0.02) ratio.push_back(c.aln[known[p]].dist/d[p]);
-    }
-    const double scale = ratio.size() < 3 ? 1 : std::clamp(quantile(ratio,0.5),0.5,2.0);
-    std::vector<std::array<uint32_t,2>> missing;
-    double sum_columns = 0, pairs = 0, widest = 0;
-    for (uint32_t i = 0; i < n; ++i) for (uint32_t j = i+1; j < n; ++j) {
-        size_t p = size_t(i)*n+j, q = size_t(j)*n+i;
-        if (by_column[p]) d[p] = std::min(kMaxDistance,scale*d[p]);
-        else if (known[p] != kNone) {
-            d[p] = std::min(kMaxDistance,double(c.aln[known[p]].dist));
-            var[p] = c.aln[known[p]].aligned_len;
-        } else {
-            missing.push_back({i,j});
-            continue;
-        }
-        d[q] = d[p];
-        widest = std::max(widest,d[p]);
-        sum_columns += var[p];
-        pairs += 1;
-    }
-    for (auto [i,j] : missing) {  // no shared evidence: as far apart as anything in the unit
-        d[size_t(i)*n+j] = d[size_t(j)*n+i] = std::max(widest,2*cal.D_root);
-        var[size_t(i)*n+j] = 10;
-    }
-    for (uint32_t i = 0; i < n; ++i) for (uint32_t j = i+1; j < n; ++j) {
-        size_t p = size_t(i)*n+j;
-        double sim = std::max(0.01,std::exp(-d[p]));
-        var[p] = var[size_t(j)*n+i] = (1-sim)/(sim*std::max(1.0,var[p]));
-    }
-    g.columns = pairs > 0 ? sum_columns/pairs : 1;
-    g.tree = join_neighbors(n,d,std::move(var));
-    g.geo = measure(g.tree,d);
-    if (n >= 4 && rows.columns) {
-        Walk w(g.tree);
-        add_support(g.tree,w,g.geo,[&](uint32_t i, uint32_t j, std::array<double,kBlocks>& out) {
-            out.fill(d[size_t(i)*n+j]);
-            if (!by_column[size_t(std::min(i,j))*n+std::max(i,j)]) return;
-            auto blocks = rows.compare(i,j);
-            Comparison all;
-            for (auto& b : blocks) all.add(b,1);
-            for (int b = 0; b < kBlocks; ++b) if (blocks[b].n && all.n > blocks[b].n) {
-                auto rest = all;
-                rest.add(blocks[b],-1);
-                out[b] = std::min(kMaxDistance,scale*rest.distance());
+    const Columns columns = n >= 4 ? align_leaves(c,leaf,center) : Columns(n);
+    uint64_t state = 0x9e3779b97f4a7c15u*(leaf[0]+1);
+    auto random = [&] {
+        state ^= state<<13;
+        state ^= state>>7;
+        state ^= state<<17;
+        return double(state>>12)*0x1p-52;
+    };
+    std::vector<GeneTree> out;
+    for (int replicate = 0; replicate <= (n >= 4 && n <= kMaxReplicated ? kReplicates : 0); ++replicate) {
+        std::vector<uint32_t> use;
+        for (uint32_t k = 0; k < columns.count; ++k) if (!replicate || random() >= 0.5) use.push_back(k);
+        const uint32_t enough = std::max(1u,std::min(replicate ? 15u : 30u,uint32_t(use.size())/2));
+        std::vector<double> d(n*n), var(n*n,-1), ratio;  // `var` holds the number of columns first
+        #pragma omp parallel num_threads(c.threads) if(n > kMaxReplicated && !omp_in_parallel())
+        {
+            std::vector<Columns::Match> match;
+            #pragma omp for schedule(dynamic,8)
+            for (size_t i = 0; i < (use.empty() ? 0 : n); ++i) {
+                columns.compare(i,use,match);
+                for (size_t j = 0; j < n; ++j) if (j != i && match[j].n >= enough) {
+                    d[i*n+j] = compute_aln_distance(int32_t(match[j].score)-4*int32_t(match[j].n),int32_t(match[j].self),0,match[j].n);
+                    var[i*n+j] = match[j].n;
+                }
             }
-        });
+        }
+        for (size_t i = 0; i < n; ++i) for (size_t j = i+1; j < n; ++j)
+            if (const uint32_t e = known[i*n+j]; e != kNone && var[i*n+j] > 0 && d[i*n+j] > 0.02 && c.aln[e].dist > 0.02)
+                ratio.push_back(cal.distance(c,e)/d[i*n+j]);
+        const double scale = ratio.size() < 3 ? 1 : std::clamp(quantile(ratio,0.5),0.5,2.0);
+        double sum_columns = 0, pairs = 0, widest = 2*cal.D_root;
+        for (size_t i = 0; i < n; ++i) for (size_t j = i+1; j < n; ++j) {
+            const size_t p = i*n+j;
+            const uint32_t e = known[p];
+            const bool direct = e != kNone && (var[p] < 0 || (replicate && replicate%4 == 0));
+            if (direct) {
+                d[p] = cal.distance(c,e);
+                var[p] = c.aln[e].aligned_len;
+                if (replicate) d[p] *= std::exp((random()+random()+random()+random()-2)*std::sqrt(3*cal.noise(d[p],var[p])));
+            } else if (var[p] < 0) continue;
+            else {
+                d[p] *= scale;
+                // Stage 1 saw no similarity, so the pair is older than these well aligned columns suggest.
+                if (e == kNone) d[p] = std::max(d[p],(d[p]+cal.D_root)/2);
+            }
+            widest = std::max(widest,d[p]);
+            sum_columns += var[p]*(replicate && !direct ? 2 : 1);  // support always refers to all columns
+            pairs += 1;
+        }
+        for (size_t i = 0; i < n; ++i) for (size_t j = i+1; j < n; ++j) {
+            const size_t p = i*n+j;
+            if (var[p] < 0) { d[p] = widest; var[p] = 10; }  // no shared evidence: as far apart as anything in the unit
+            d[j*n+i] = d[p];
+            var[p] = var[j*n+i] = d[p]*d[p]*cal.noise(d[p],var[p]);
+        }
+        GeneTree& g = out.emplace_back(empty);
+        g.columns = pairs > 0 ? sum_columns/pairs : 1;
+        g.tree = join_neighbors(uint32_t(n),d,std::move(var));
+        g.geo = measure(g.tree,d);
+        // An edge is supported if it is long for the sampling error of the distance across it.
+        // Noise that all leaves of a side share cancels out, which leaves 40% of the error.
+        const Walk w(g.tree);
+        for (uint32_t v = w.n; v+1 < w.N; ++v) if (w.count[v]+1 < n) {
+            const double across = g.geo.across[v], error = 0.4*across*std::sqrt(cal.noise(across,g.columns));
+            g.tree.err[v] = std::max(0.01,0.5*std::erfc(std::max(0.0,edge_length(w,g.geo,v))/(std::sqrt(2.0)*error)));
+        }
     }
-    return g;
+    return out;
+}
+
+// Average linkage by the share of trees that put two leaves into one group. Pair F1 is highest
+// if exactly the pairs above F1/2 stay together, and F1 is about 0.9.
+std::vector<uint32_t> vote(const std::vector<std::vector<uint32_t>>& labels) {
+    const uint32_t n = labels[0].size();
+    std::vector<uint32_t> together(size_t(n)*n);
+    for (auto& l : labels) for (uint32_t i = 0; i < n; ++i) for (uint32_t j = 0; j < n; ++j) together[size_t(i)*n+j] += l[i] == l[j];
+    std::vector<std::map<uint32_t,double>> share(n);
+    for (uint32_t i = 0; i < n; ++i) for (uint32_t j = 0; j < n; ++j)
+        if (const uint32_t k = together[size_t(i)*n+j]; k && i != j) share[i].emplace_hint(share[i].end(),j,double(k)/double(labels.size()));
+    return link_averages(std::move(share),std::vector<double>(n,1),kMinShare,n).labels();
 }
 
 struct Draft {
@@ -317,20 +268,26 @@ std::vector<Draft> draft_clusters(const Context& c, const Calibration& cal, cons
                 drafts.push_back({{d.clades.begin()+b,d.clades.begin()+std::min(d.clades.size(),b+kMaxLeaves)}});
         }
     };
+    constexpr double inflation = 1.8;
     size_t big = 0;
-    for (; big < parts.size() && parts[big].size() > 512; ++big) split(split,parts[big],1.5,out[big]);
+    for (; big < parts.size() && parts[big].size() > 512; ++big) split(split,parts[big],inflation,out[big]);
     #pragma omp parallel for schedule(dynamic,16) num_threads(c.threads)
-    for (size_t i = big; i < parts.size(); ++i) split(split,parts[i],1.5,out[i]);
+    for (size_t i = big; i < parts.size(); ++i) split(split,parts[i],inflation,out[i]);
     std::vector<Draft> all;
     for (auto& o : out) for (auto& d : o) all.push_back(std::move(d));
     return all;
 }
 
-// Merge drafts whose best cross alignments leave a fair chance of post-root divergence.
+// Average linkage of drafts by the probability that they split after the root, taken from their
+// ten best cross alignments. Unrelated families blur the profile and the tree of a unit, so only
+// drafts that more likely belong together share one, and only up to a moderate size.
 std::vector<uint32_t> merge_drafts(const Context& c, const Calibration& cal, const Graph& g, const std::vector<Draft>& drafts) {
     std::vector<uint32_t> owner(c.R);
-    for (uint32_t d = 0; d < drafts.size(); ++d)
+    std::vector<double> leaves;
+    for (uint32_t d = 0; d < drafts.size(); ++d) {
+        leaves.push_back(double(drafts[d].clades.size()));
         for (auto& clade : drafts[d].clades) for (auto r : clade) owner[r] = d;
+    }
     struct Cross { uint32_t a, b; float p; };
     std::vector<std::vector<Cross>> found(c.threads);
     #pragma omp parallel for schedule(static) num_threads(c.threads)
@@ -347,270 +304,402 @@ std::vector<uint32_t> merge_drafts(const Context& c, const Calibration& cal, con
     }
     std::vector<Cross> cross;
     for (auto& f : found) cross.insert(cross.end(),f.begin(),f.end());
-    auto by_pair = [](const Cross& s, const Cross& t) {
+    std::sort(cross.begin(),cross.end(),[](const Cross& s, const Cross& t) {
         return s.a != t.a ? s.a < t.a : s.b != t.b ? s.b < t.b : s.p > t.p;
-    };
-    std::sort(cross.begin(),cross.end(),by_pair);
-    std::vector<Cross> links;
+    });
+    std::vector<std::map<uint32_t,double>> sum(drafts.size());
     for (size_t i = 0, end; i < cross.size(); i = end) {
-        double sum = 0;
-        for (end = i; end < cross.size() && cross[end].a == cross[i].a && cross[end].b == cross[i].b; ++end)
-            if (end-i < 10) sum += cross[end].p;
-        double mean = sum/double(std::min<size_t>(10,end-i));
-        if (mean >= 0.15) links.push_back({cross[i].a,cross[i].b,float(mean)});
+        const auto [a,b,p] = cross[i];
+        double top = 0;
+        for (end = i; end < cross.size() && cross[end].a == a && cross[end].b == b; ++end) if (end-i < 10) top += cross[end].p;
+        sum[a][b] = sum[b][a] = top/double(std::min<size_t>(10,end-i))*leaves[a]*leaves[b];
     }
-    std::stable_sort(links.begin(),links.end(),[](auto& s, auto& t) { return s.p > t.p; });
-    Forest unit(drafts.size());
-    std::vector<uint32_t> leaves;
-    for (auto& d : drafts) leaves.push_back(d.clades.size());
-    for (auto [a,b,p] : links) {
-        a = unit.find(a);
-        b = unit.find(b);
-        if (a == b || leaves[a]+leaves[b] > kMaxLeaves) continue;
-        unit.join(a,b);
-        leaves[std::min(a,b)] = leaves[a]+leaves[b];
-    }
-    std::vector<uint32_t> out(drafts.size());
-    for (uint32_t d = 0; d < drafts.size(); ++d) out[d] = unit.find(d);
-    return out;
+    return link_averages(std::move(sum),leaves,kMergeLimit,kMergedLeaves).labels();
 }
 
-// Choose the species root that explains gene trees with the fewest extra lineages.
-void refine_root(Calibration& cal, const std::vector<GeneTree>& trees, int threads) {
-    auto var = cal.root_variance;
-    for (auto& v : var) v += 1e-4*cal.D_root*cal.D_root;  // no root is certain beyond 1% of the depth
-    const double low = *std::min_element(var.begin(),var.end());
-    double best = kInf;
-    uint32_t choice = 0;
-    auto trial = cal;
-    for (uint32_t v = 0; v < var.size(); ++v) {
-        if (var[v] > 4*low || v == cal.species.kid.back()[1]) continue;  // both root edges are one edge
-        trial.set_root(v);
-        int64_t extra = 0, informative = 0;
-        #pragma omp parallel for schedule(dynamic,64) num_threads(threads) reduction(+:extra,informative)
-        for (size_t i = 0; i < trees.size(); ++i) {
-            const auto& g = trees[i];
-            std::vector<uint8_t> color;
-            for (auto s : g.species) color.push_back(trial.side[s]);
-            auto ones = std::count(color.begin(),color.end(),1);
-            if (ones < 2 || color.size()-ones < 2) continue;
-            ++informative;
-            extra += color_changes(g.tree,color)-1;
+// Copy numbers of every group, one row of species counts per group.
+struct CopyTable {
+    std::vector<uint8_t> copies;
+    std::vector<uint32_t> species;  // per group: species with a copy
+    size_t units = 0;               // trees with at least one group of several species
+};
+void count_copies(const std::vector<GeneTree>& trees, const std::vector<std::vector<uint32_t>>& cuts, uint32_t S, CopyTable& t) {
+    for (size_t i = 0; i < trees.size(); ++i) {
+        const size_t start = t.species.size(), end = start+1+*std::max_element(cuts[i].begin(),cuts[i].end());
+        t.species.resize(end);
+        t.copies.resize(end*S);
+        for (size_t l = 0; l < cuts[i].size(); ++l) {
+            uint8_t& n = t.copies[(start+cuts[i][l])*S+trees[i].species[l]];
+            t.species[start+cuts[i][l]] += !n;
+            n = uint8_t(std::min<uint32_t>(n+1,kCopies-1));
         }
-        double score = std::log((double(extra)+1)/(double(informative)+2))+std::log(var[v]/low);
-        if (score < best) { best = score; choice = v; }
+        t.units += std::any_of(t.species.begin()+ptrdiff_t(start),t.species.end(),[](uint32_t x) { return x > 1; });
     }
-    cal.set_root(choice);
 }
 
-// Re-estimate the rate SD from trees with one clean split between the two root sides. These
-// are the most regular trees, so the estimate can raise the prior but not lower it.
-void refine_rate_sd(Calibration& cal, const std::vector<GeneTree>& trees) {
+// Expectation maximization for the loss and duplication rate of every species-tree branch, from
+// lineages that enter a branch alone, and for the chance of an older paralog. Every tree was
+// counted `draws` times.
+void refine_history(Calibration& cal, const CopyTable& t, int draws) {
+    const uint32_t S = cal.S, root = 2*S-2;
+    auto& h = cal.history;
+    std::map<std::vector<uint8_t>,double> kinds;
+    double groups = 0;
+    for (size_t k = 0; k < t.species.size(); ++k) if (t.species[k] > 1) {
+        groups += 1.0/draws;
+        if (t.species[k] > 2 || S < 4) kinds[{t.copies.begin()+ptrdiff_t(k*S),t.copies.begin()+ptrdiff_t((k+1)*S)}] += 1.0/draws;
+    }
+    h.old = std::clamp((groups-double(t.units)/draws+5*0.25)/(groups+5),0.05,0.60);
+    using Row = std::array<double,kCopies>;
+    std::vector<Row> like(root+1), out(root+1), inner(root+1);
+    for (int round = 0; round < 4; ++round) {
+        std::vector<std::array<double,kCopies>> seen(root+1);  // expected lineages by their number of copies below
+        for (auto& [copies,weight] : kinds) {
+            for (uint32_t v = 0; v < root; ++v) {
+                Row& in = inner[v];
+                in.fill(0);
+                if (v < S) in[copies[v]] = 1;
+                else for (uint32_t j = 0; j < kCopies; ++j) in[j] = like[cal.species.kid[v-S][0]][j]*like[cal.species.kid[v-S][1]][j];
+                for (uint32_t k = 0; k < kCopies; ++k) {
+                    like[v][k] = 0;
+                    for (uint32_t j = 0; j < kCopies; ++j) like[v][k] += in[j]*h.step[(size_t(v)*kCopies+j)*kCopies+k];
+                }
+            }
+            for (uint32_t v = root; v >= S; --v) {
+                Row at{};  // probability of the rest of the tree given the copies at node v
+                if (v == root) at[1] = 1;
+                else for (uint32_t j = 0; j < kCopies; ++j) for (uint32_t k = 0; k < kCopies; ++k)
+                    at[j] += out[v][k]*h.step[(size_t(v)*kCopies+j)*kCopies+k];
+                auto [a,b] = cal.species.kid[v-S];
+                for (uint32_t j = 0; j < kCopies; ++j) { out[a][j] = at[j]*like[b][j]; out[b][j] = at[j]*like[a][j]; }
+            }
+            for (uint32_t v = 0; v < root; ++v) {
+                double total = 0;
+                for (uint32_t k = 0; k < kCopies; ++k) total += out[v][k]*like[v][k];
+                if (total <= 0) continue;
+                for (uint32_t j = 0; j < kCopies; ++j)
+                    seen[v][j] += weight*out[v][1]*h.step[(size_t(v)*kCopies+j)*kCopies+1]*inner[v][j]/total;
+            }
+        }
+        double further = kPriorWeight*0.25, steps = kPriorWeight;
+        for (uint32_t v = 0; v < root; ++v) {
+            double several = 0;
+            for (uint32_t j = 2; j < kCopies; ++j) {
+                several += seen[v][j];
+                further += (j-2)*seen[v][j];
+                steps += (j-1)*seen[v][j];
+            }
+            const double alive = seen[v][1]+several;
+            h.lost[v] = std::clamp((seen[v][0]+5*0.10)/(alive+seen[v][0]+5),0.01,0.60);
+            h.more[v] = std::clamp((several+kPriorWeight*0.05)/(alive+kPriorWeight),0.01,0.80);
+        }
+        h.many = std::clamp(further/steps,0.02,0.80);
+        h.prepare();
+    }
+}
+
+// Measure how regular gene trees are, from trees with one clean split between the two root
+// sides: the typical relative age of the root and its spread beyond sampling noise.
+void refine_ages(Calibration& cal, const std::vector<GeneTree>& trees) {
     std::vector<double> age, noise;
     for (auto& g : trees) {
-        Walk w(g.tree);
+        const Walk w(g.tree);
         std::vector<uint32_t> ones(w.N);
-        for (uint32_t v = 0; v < w.N; ++v)
-            ones[v] = v < w.n ? cal.side[g.species[v]] == 1 : ones[g.tree.kid[v-w.n][0]]+ones[g.tree.kid[v-w.n][1]];
+        std::vector<double> reach(w.N);
+        for (uint32_t v = 0; v < w.N; ++v) {
+            if (v < w.n) { ones[v] = cal.species.side[g.species[v]] == 1; reach[v] = cal.species.reach[g.species[v]]; }
+            else { auto [a,b] = g.tree.kid[v-w.n]; ones[v] = ones[a]+ones[b]; reach[v] = reach[a]+reach[b]; }
+        }
         const uint32_t all = ones[w.N-1];
         if (all < 2 || w.n-all < 2) continue;
         for (uint32_t v = 0; v+1 < w.N; ++v) {
             if (w.count[v] != (ones[v] ? all : w.n-all) || (ones[v] && ones[v] != all)) continue;
-            auto h = root_heights(w,g.geo,v);
+            const double near = reach[v]/w.count[v], far = (reach[w.N-1]-reach[v])/(w.n-w.count[v]);
             auto rate = g.rate;
-            double d = 2*std::min(h[0],h[1]), r = quantile(rate,0.5);
-            if (d > 0) {
-                age.push_back(std::log(d/(r*cal.D_root)));
-                noise.push_back(cal.age_variance(d,g.columns)-cal.sigma_rate*cal.sigma_rate);
+            const double span = g.geo.across[v];
+            if (span > 0) {
+                age.push_back(std::log(span/(quantile(rate,0.5)*(near+far))));
+                noise.push_back(cal.noise(span,g.columns));
             }
             break;
         }
     }
     if (age.empty()) return;
-    const double n = age.size(), center = quantile(age,0.5);
+    const double n = double(age.size()), center = quantile(age,0.5);
     for (auto& a : age) a = std::abs(a-center);
-    double sd = 1.4826*quantile(age,0.5);
-    sd = std::sqrt(std::max(0.0,sd*sd-quantile(noise,0.5)));
-    cal.sigma_rate = std::clamp((n*sd+kPriorWeight*kRateSdPrior)/(n+kPriorWeight),kRateSdPrior,0.50);
+    const double sd = std::sqrt(std::max(0.0,std::pow(1.4826*quantile(age,0.5),2)-quantile(noise,0.5)));
+    cal.root_age = std::exp(center*n/(n+kPriorWeight));
+    cal.sigma_rate = std::clamp((n*sd+kPriorWeight*kRateSdPrior)/(n+kPriorWeight),0.15,0.50);
 }
 
-// Re-estimate the loss probability: how often a lineage seen on one root side lacks the other.
-void refine_loss(Calibration& cal, const std::vector<GeneTree>& trees, const std::vector<Cut>& cuts) {
-    uint32_t width[3]{};
-    for (auto s : cal.side) ++width[s];
-    double lost = 0, seen = 0;
-    for (size_t i = 0; i < trees.size(); ++i) {
-        const auto& g = trees[i];
-        uint32_t groups = 1+*std::max_element(cuts[i].group.begin(),cuts[i].group.end());
-        if (groups < 2) continue;
-        std::vector<uint8_t> mask(groups);
-        std::vector<uint32_t> first(groups,kNone);
-        std::vector<bool> several(groups);
-        for (uint32_t l = 0; l < g.species.size(); ++l) {
-            uint32_t k = cuts[i].group[l];
-            mask[k] |= cal.side[g.species[l]];
-            if (first[k] == kNone) first[k] = g.species[l];
-            else if (first[k] != g.species[l]) several[k] = true;
-        }
-        if (std::find(mask.begin(),mask.end(),3) == mask.end()) continue;
-        for (uint32_t k = 0; k < groups; ++k) if (several[k]) for (int s : {1,2}) if ((mask[k]&s) && width[s] > 1) {
-            seen += 1;
-            lost += mask[k] != 3;
-        }
+// Density of a measured age if the true age is uniform between lo and hi and its logarithm has
+// this SD. One measurement in ten has twice the SD.
+double smear(double a, double lo, double hi, double sd) {
+    double sum = 0;
+    for (auto [weight,s] : {std::pair{0.9,sd},std::pair{0.1,2*sd}}) {
+        auto below = [&](double t) { return t <= 0 ? 0.0 : 0.5*std::erfc((s*s-std::log(t/a))/(s*std::sqrt(2.0))); };
+        sum += weight*std::exp(s*s/2)*(below(hi)-below(lo))/(hi-lo);
     }
-    cal.q = std::clamp((lost+kPriorWeight*kLossPrior)/(seen+kPriorWeight),0.02,0.50);
+    return sum+1e-12;
+}
+double before_root(double a, double sd) {
+    return 0.6*smear(a,1,1.6,sd)+0.3*smear(a,1.6,2.6,sd)+0.1*smear(a,2.6,6,sd);
+}
+double at_split(double a, double at, double sd) {  // speciation at a known age
+    double sum = 0;
+    for (auto [weight,s] : {std::pair{0.9,sd},std::pair{0.1,2*sd}})
+        sum += weight*std::exp(-std::pow(std::log(a/at)/s,2)/2)/(a*s*2.5066282746310002);
+    return sum+1e-12;
 }
 }
 
 Geometry measure(const Tree& t, const std::vector<double>& d) {
-    Walk w(t);
-    Sums s(t.n);
-    each_pair(w,[&](uint32_t v, uint32_t i, uint32_t j) { s.add(v,i,j,d[size_t(i)*t.n+j]); });
-    return geometry(w,s);
-}
-
-// Minimum number of color changes on an unrooted tree with leaves colored 1 or 2.
-uint32_t color_changes(const Tree& t, std::span<const uint8_t> color) {
-    std::vector<uint8_t> set(color.begin(),color.end());
-    uint32_t changes = 0;
-    for (auto [a,b] : t.kid) {
-        uint8_t common = set[a]&set[b];
-        changes += !common;
-        set.push_back(common ? common : set[a]|set[b]);
+    const Walk w(t);
+    const uint32_t n = w.n, N = w.N;
+    Geometry g{std::vector<double>(2*N),std::vector<double>(2*N),std::vector<double>(2*N),std::vector<double>(N)};
+    // Distance sums: between the two parts of a node, among its leaves, from them to all leaves
+    // and to all others.
+    std::vector<double> cross(N), within(N), total(N), out(N);
+    for (uint32_t v = 0; v < N; ++v) {
+        if (v < n) total[v] = std::accumulate(&d[size_t(v)*n],&d[size_t(v)*n]+n,0.0);
+        else {
+            auto [a,b] = t.kid[v-n];
+            for (uint32_t p = w.lo[a]; p < w.lo[a]+w.count[a]; ++p) for (uint32_t q = w.lo[b]; q < w.lo[b]+w.count[b]; ++q)
+                cross[v] += d[size_t(w.leaf[p])*n+w.leaf[q]];
+            total[v] = total[a]+total[b];
+            within[v] = within[a]+within[b]+cross[v];
+        }
+        out[v] = total[v]-2*within[v];
+        if (v < N-1) g.across[v] = out[v]/(double(w.count[v])*(n-w.count[v]));
     }
-    return changes;
-}
-
-// ln P(species of two sister clades | duplication before the root) - ln P(same | later event).
-// Sets are 1, 2 or 3 (both sides). After the root no clade below a join can hold both sides, so
-// each such clade needs a tree error; err is their joint probability, and its square root allows
-// for errors that occur together. Independent lineages usually share species on a common side.
-// Most later nodes are speciations, which do not.
-double side_log_ratio(int a, int b, bool shared, double q, double err) {
-    const double one = q/(1+q), both = (1-q)/(1+q);
-    double before = (a == b ? 1 : 2)*(a == 3 ? both : one)*(b == 3 ? both : one);
-    double after = a == 3 || b == 3 ? std::sqrt(err) : a == b ? 0.25 : 0.5;
-    if (a&b) {
-        before *= shared ? 1-kMixup : kMixup;
-        after *= shared ? kMixup : 1-kMixup;
+    auto place = [&](uint32_t e, double lr, double lp, double rp) {  // heights from three mean distances
+        auto [l,r] = w.parts(e);
+        g.left[e] = (lr+lp-rp)/2;
+        g.right[e] = (lr+rp-lp)/2;
+        g.depth[e] = (w.leaves(l)*g.left[e]+w.leaves(r)*g.right[e])/(w.leaves(l)+w.leaves(r));
+    };
+    for (uint32_t v = n; v+1 < N; ++v) {
+        auto [a,b] = t.kid[v-n];
+        double ca = w.count[a], cb = w.count[b], cu = n-w.count[v];
+        double ab = cross[v]/(ca*cb), au = (out[a]-cross[v])/(ca*cu), bu = (out[b]-cross[v])/(cb*cu);
+        place(v,ab,au,bu);
+        place(a+N,bu,ab,au);
+        place(b+N,au,ab,bu);
     }
-    return std::log(before/after);
+    return g;
 }
 
-// ln posterior odds below which joining l and r proteins raises the expected weighted pair F1.
+// ln odds above which joining l and r proteins raises the expected weighted pair F1. Each false
+// pair counts 1/(l-1)+1/(r-1), and each true pair 1/(l+r-1).
 double join_threshold(double l, double r) {
     auto t = [](double n) { return n >= 2 ? 1/(n-1) : 0.0; };
-    return std::log(kTargetF1/(2-kTargetF1)*std::max(1.0,(l+r-1)*(t(l)+t(r))));
+    return std::log(std::max(1.0,(l+r-1)*(t(l)+t(r))));
 }
 
-// Exact minimum over all roots and all sets of cut edges. A subtree is closed when its groups
-// are final, or open when one group with side set 1, 2 or 3 continues through the edge above it.
-Cut cut_tree(const GeneTree& g, const Calibration& cal) {
+// Dynamic program over the directed subtrees. Each one knows its cheapest open group, which
+// continues through the edge above it, and its lowest cost when all of its groups are final.
+std::vector<uint32_t> cut_tree(const GeneTree& g, const Calibration& cal, std::optional<double> odds) {
     const Tree& t = g.tree;
-    Cut out;
-    out.group.assign(t.n,0);
+    std::vector<uint32_t> out(t.n);
     if (t.n < 2) return out;
-    Walk w(t);
-    const uint32_t n = w.n, N = w.N, words = (cal.S+63)/64;
-    struct Cell {
-        std::array<double,4> open{kInf,kInf,kInf,kInf};
-        std::array<std::array<uint8_t,2>,4> how{};  // per set: sets taken from both parts, 0 = closed
-        double closed = 0;
-        uint8_t state = 0;  // side set of the group that spans the subtree root, 0 if cut there
+    const uint32_t S = cal.S, top_species = 2*S-2, words = (S+63)/64;
+    const auto& sp = cal.species;
+    const double old = -std::log(cal.history.old);
+    const Walk w(t);
+    const uint32_t n = w.n, N = w.N;
+    struct Open {
+        double cost;       // without that of the copy numbers of this unfinished group
+        double size;       // proteins
+        uint32_t lca;      // species-tree node of the group
+        uint64_t parts;    // parts of the species tree with a member
+        bool left, right;  // whether the group continues in the two subtrees
     };
-    std::vector<Cell> cell(2*N);
-    std::vector<double> rate(2*N), size(2*N), buffer;
-    std::vector<uint64_t> has(size_t(2*N)*words), first(words);  // species of each subtree; side 1
-    for (uint32_t s = 0; s < cal.S; ++s) first[s/64] |= uint64_t(cal.side[s] == 1)<<s%64;
+    std::vector<Open> open(2*N);
+    std::vector<uint8_t> copies(size_t(2*N)*S), closing(2*N);  // `closing`: a group ends at the top of the subtree
+    std::vector<double> closed(2*N), rate(2*N), reach(2*N), buffer;
+    std::vector<uint64_t> has(size_t(2*N)*words);              // species of each subtree
     for (uint32_t e = 0; e < 2*N; ++e) {
         if (e == N-1 || (e >= N && (e == 2*N-1 || w.parent[e-N] == N-1))) continue;
         buffer.clear();
         const uint32_t v = e < N ? e : e-N;
         for (uint32_t p = 0; p < n; ++p) if ((p >= w.lo[v] && p < w.lo[v]+w.count[v]) == (e < N)) {
-            buffer.push_back(g.rate[w.leaf[p]]);
-            size[e] += g.size[w.leaf[p]];
-            has[size_t(e)*words+g.species[w.leaf[p]]/64] |= uint64_t(1)<<g.species[w.leaf[p]]%64;
+            const uint32_t leaf = w.leaf[p], s = g.species[leaf];
+            buffer.push_back(g.rate[leaf]);
+            reach[e] += sp.reach[s]/w.leaves(e);
+            has[size_t(e)*words+s/64] |= uint64_t(1)<<s%64;
         }
         rate[e] = quantile(buffer,0.5);
     }
-    // Offer all ways to join the open groups of parts l and r at a node with these heights.
-    auto join = [&](uint32_t l, uint32_t r, double left, double right, auto&& offer) {
-        double age = cal.log_odds(2*std::max(0.0,std::min(left,right)),std::min(rate[l],rate[r]),g.columns);
-        double fixed = std::clamp(age,-kAgeLimit,kAgeLimit)+join_threshold(size[l],size[r]);
-        int shared = 0;  // root sides with a species that both parts contain
-        for (uint32_t k = 0; k < words; ++k) {
-            uint64_t both = has[size_t(l)*words+k]&has[size_t(r)*words+k];
-            shared |= int((both&first[k]) != 0)|int((both&~first[k]) != 0)<<1;
-        }
-        for (int a = 1; a <= 3; ++a) for (int b = 1; b <= 3; ++b) {
-            double open = cell[l].open[a]+cell[r].open[b];
-            double err = (a == 3 ? w.err(l) : 1)*(b == 3 ? w.err(r) : 1);
-            if (open < kInf) offer(open+fixed+side_log_ratio(a,b,a&b&shared,cal.q,err),a,b);
-        }
+
+    // Rate of a clade from its own depth: the height of its top node relative to the age of the
+    // common ancestor of its species. Older duplications inside make it too high, so the mean
+    // rate of the two parts is an upper limit. Clades of one species keep the rate of their leaves.
+    std::vector<double> inner(2*N);  // 0 if unknown
+    auto measure_rate = [&](uint32_t e) {
+        const auto [l,r] = w.parts(e);
+        uint32_t m = kNone;
+        for (uint32_t s = 0; s < S; ++s) if (has[size_t(e)*words+s/64]>>s%64&1) m = m == kNone ? s : sp.lca[size_t(m)*(2*S-1)+s];
+        const double own = sp.age[m] > 0.05 ? std::max(0.0,g.geo.depth[e])/(reach[e]*sp.age[m]*cal.root_age) : 0;
+        double sum = 0, leaves = 0;
+        for (auto x : {l,r}) if (inner[x] > 0) { sum += w.leaves(x)*std::log(inner[x]); leaves += w.leaves(x); }
+        const double parts = leaves > 0 ? std::exp(sum/leaves) : 0;
+        inner[e] = own > 0 && parts > 0 ? std::min(own,parts) : std::max(own,parts);
+        if (inner[e] > 0) inner[e] = std::clamp(inner[e],0.25,4.0);
     };
-    // Every node costs its deviation from a clock, whether or not its parts are joined.
-    auto imbalance = [&](double left, double right) {
-        left = std::max(0.02,left);
-        right = std::max(0.02,right);
-        double ratio = std::log(left/right);
-        return ratio*ratio/(2*cal.age_variance(left+right,g.columns));
+    for (uint32_t v = n; v+1 < N; ++v) measure_rate(v);
+    for (uint32_t v = N-1; v-- > 0;) if (w.parent[v] != N-1) measure_rate(v+N);
+    auto own_rate = [&](uint32_t e) { return inner[e] > 0 ? inner[e] : rate[e]; };
+
+    // Cost of duplicating somewhere between the root and each species-tree node. A duplication
+    // below the root cannot span it, so at the root itself this only stands for tree errors.
+    // Misplaced leaves look like duplications, which matters most on short branches. The average
+    // rate over time therefore pulls on every branch without a burst.
+    std::vector<double> event(2*S-1);
+    double found = 0, time = 0;
+    for (uint32_t v = top_species; v-- > 0;) {
+        event[v] = event[sp.up[v]]+cal.history.more[v];
+        found += std::min(cal.history.more[v],kBurst/2);
+        time += sp.age[sp.up[v]]-sp.age[v];
+    }
+    event[top_species] = 0.3;
+    for (uint32_t v = 0; v <= top_species; ++v) {
+        const double own = std::clamp(event[v],0.01,0.9), usual = found/time*(v == top_species ? 0.5 : 1-std::min(sp.age[v],0.95));
+        event[v] = -std::log(own)+kPull*std::max(0.0,1-own/kBurst)*std::log(own/usual);
+    }
+
+    // Age of a node, and the costs of uneven heights after a speciation, of uneven heights after
+    // a duplication, and of a split before the root.
+    struct Node { double age, sd, clock, uneven, cut; };
+    auto weigh = [&](uint32_t l, uint32_t r, double left, double right) {
+        Node j;
+        const double pace = std::min(rate[l],rate[r])*cal.root_age, noise = cal.noise(std::max(0.0,left)+std::max(0.0,right),g.columns);
+        const double a = std::max(0.01,left/(reach[l]*pace)), b = std::max(0.01,right/(reach[r]*pace));
+        const double x = std::log(std::max(a,0.05)/std::max(b,0.05)), var = 2*cal.sigma_rate*cal.sigma_rate+noise;
+        auto tail = [&](double y) { return 2.5*std::log1p(y*y/(4*var)); };
+        j.age = std::clamp(std::min(a,b),0.01,6.0);
+        j.sd = std::sqrt(cal.sigma_rate*cal.sigma_rate+noise);
+        j.clock = tail(x);
+        j.uneven = tail(x-std::log(own_rate(l)/own_rate(r)));  // one copy often evolves faster
+        j.cut = -std::log(before_root(j.age,j.sd));
+        return j;
     };
+    auto common = [&](uint32_t l, uint32_t r) { return sp.lca[size_t(open[l].lca)*(2*S-1)+open[r].lca]; };
+    auto join = [&](const Node& j, uint32_t l, uint32_t r) {
+        const Open &a = open[l], &b = open[r];
+        const uint32_t m = common(l,r);
+        // A duplication dates from below the parent of m. If it looks younger than its species
+        // allow, that only shows noise.
+        const double low = m == top_species ? 0.5 : std::min(sp.age[m],0.95);
+        const double later = smear(std::max(j.age,(1+low)/2),low,1,j.sd), at = std::max(0.02,sp.age[m]);
+        const bool speciation = sp.doubtful[m] ? !(a.parts & b.parts) : m != a.lca && m != b.lca;
+        double cost = speciation ? j.clock-std::log(0.9*at_split(std::max(j.age,at),at,j.sd)+0.1*later)
+                                 : j.uneven-std::log(later)+event[m];
+        // A group that spans the root cannot be older than the root, so the tree must be wrong.
+        if (a.lca == top_species) cost -= std::log(w.err(l));
+        if (b.lca == top_species) cost -= std::log(w.err(r));
+        return cost+(odds ? *odds : join_threshold(a.size,b.size));
+    };
+    auto merge = [&](uint32_t l, uint32_t r, uint8_t* to) {
+        for (uint32_t s = 0; s < S; ++s) to[s] = uint8_t(std::min<uint32_t>(copies[size_t(l)*S+s]+copies[size_t(r)*S+s],kCopies-1));
+    };
+    auto finish = [&](uint32_t e) {  // close the open group, if that is cheaper
+        const double cost = open[e].cost+kTrust*cal.history.cost(sp,&copies[size_t(e)*S],nullptr)+old;
+        if (cost < closed[e]) { closed[e] = cost; closing[e] = 1; }
+    };
+    std::vector<uint8_t> both(S);
     auto solve = [&](uint32_t e) {
-        Cell& c = cell[e];
+        uint8_t* row = &copies[size_t(e)*S];
         if (e < n) {
-            c.state = cal.side[g.species[e]];
-            c.open[c.state] = 0;
+            open[e] = {0,g.size[e],g.species[e],uint64_t(1)<<sp.part[g.species[e]],false,false};
+            row[g.species[e]] = 1;
+            closed[e] = kInf;
+            finish(e);
             return;
         }
-        auto [l,r] = w.parts(e);
-        auto offer = [&](double cost, int a, int b) {
-            if (cost < c.open[a|b]) { c.open[a|b] = cost; c.how[a|b] = {uint8_t(a),uint8_t(b)}; }
+        const auto [l,r] = w.parts(e);
+        const Node j = weigh(l,r,g.geo.left[e],g.geo.right[e]);
+        const uint64_t* outside = has.data()+size_t(e < N ? w.above(e) : e-N)*words;
+        double best = kInf;
+        auto offer = [&](const Open& o, const uint8_t* counts) {
+            const double cost = o.cost+kTrust*cal.history.cost(sp,counts,outside);  // the rest may lie outside
+            if (cost < best) { best = cost; open[e] = o; std::copy_n(counts,S,row); }
         };
-        join(l,r,g.geo.left[e],g.geo.right[e],offer);
         // Closing one part while the other continues means that the tree misplaces the closed part.
-        const double misplaced = -std::log(kMixup*w.err(e));
-        for (int s = 1; s <= 3; ++s) {
-            offer(cell[l].open[s]+cell[r].closed+misplaced,s,0);
-            offer(cell[l].closed+cell[r].open[s]+misplaced,0,s);
-        }
-        c.closed = cell[l].closed+cell[r].closed;
-        for (int s = 1; s <= 3; ++s) if (c.open[s] < c.closed) { c.closed = c.open[s]; c.state = uint8_t(s); }
-        const double clock = imbalance(g.geo.left[e],g.geo.right[e]);
-        c.closed += clock;
-        for (auto& cost : c.open) cost += clock;
+        const double misplaced = j.uneven-std::log(kMixup*w.err(e))
+                               -std::log(std::max(before_root(j.age,j.sd),smear(std::max(j.age,0.5),0,1,j.sd)));
+        merge(l,r,both.data());
+        offer({open[l].cost+open[r].cost+join(j,l,r),open[l].size+open[r].size,common(l,r),open[l].parts|open[r].parts,true,true},both.data());
+        offer({open[l].cost+closed[r]+misplaced,open[l].size,open[l].lca,open[l].parts,true,false},&copies[size_t(l)*S]);
+        offer({open[r].cost+closed[l]+misplaced,open[r].size,open[r].lca,open[r].parts,false,true},&copies[size_t(r)*S]);
+        closed[e] = closed[l]+closed[r]+j.cut+j.uneven;
+        finish(e);
     };
     for (uint32_t v = 0; v+1 < N; ++v) solve(v);
     for (uint32_t v = N-1; v-- > 0;) if (w.parent[v] != N-1) solve(v+N);
 
-    out.cost = kInf;
-    std::array<uint8_t,2> top{};
+    double best = kInf;
+    uint32_t root = 0;
+    bool spans = false;  // whether one group continues across the root
     for (uint32_t v = 0; v+1 < N; ++v) {
         if (v == t.kid.back()[1]) continue;  // same edge as its sibling
         const uint32_t u = w.above(v);
-        auto h = root_heights(w,g.geo,v);
-        const double clock = imbalance(h[0],h[1]);
-        auto offer = [&](double cost, int a, int b) {
-            if (cost+clock < out.cost) { out.cost = cost+clock; out.root = v; top = {uint8_t(a),uint8_t(b)}; }
-        };
-        offer(cell[v].closed+cell[u].closed,0,0);
-        join(v,u,h[0],h[1],offer);
+        const auto h = root_heights(w,g.geo,v,reach[v]*rate[v],reach[u]*rate[u]);
+        const Node j = weigh(v,u,h[0],h[1]);
+        merge(v,u,both.data());
+        const double apart = closed[v]+closed[u]+j.cut+j.uneven;
+        const double joined = open[v].cost+open[u].cost+join(j,v,u)+old+kTrust*cal.history.cost(sp,both.data(),nullptr);
+        if (std::min(apart,joined) < best) { best = std::min(apart,joined); root = v; spans = joined < apart; }
     }
 
     // Walk down from the root. A closed subtree starts a new group unless it is cut at its top.
-    struct Task { uint32_t subtree; uint8_t state; uint32_t group; };
-    uint32_t groups = top[0] != 0;  // group 0 spans the root, if any does
-    std::vector<Task> todo{{out.root,top[0],0},{w.above(out.root),top[1],0}};
+    struct Task { uint32_t subtree; bool inside; uint32_t group; };
+    uint32_t groups = spans;  // group 0 spans the root, if any does
+    std::vector<Task> todo{{root,spans,0},{w.above(root),spans,0}};
     while (!todo.empty()) {
-        auto [e,state,group] = todo.back();
+        auto [e,inside,group] = todo.back();
         todo.pop_back();
-        if (!state && (state = cell[e].state)) group = groups++;
-        if (e < n) { out.group[e] = group; continue; }
-        auto [l,r] = w.parts(e);
-        auto [a,b] = cell[e].how[state];
-        todo.push_back({l,a,group});
-        todo.push_back({r,b,group});
+        if (!inside && closing[e]) { inside = true; group = groups++; }
+        if (e < n) { out[e] = group; continue; }
+        const auto [l,r] = w.parts(e);
+        todo.push_back({l,inside && open[e].left,group});
+        todo.push_back({r,inside && open[e].right,group});
     }
     return out;
+}
+
+Forest link_averages(std::vector<std::map<uint32_t,double>> sum, std::vector<double> size, double limit, double largest) {
+    // Follow nearest neighbors until two groups are each other's nearest, and merge those.
+    Forest set(sum.size());
+    std::vector<uint32_t> todo(sum.size()), chain;
+    std::iota(todo.begin(),todo.end(),0u);
+    while (!todo.empty() || !chain.empty()) {
+        if (chain.empty()) { chain.push_back(todo.back()); todo.pop_back(); }
+        uint32_t x = chain.back(), y = kNone;
+        const uint32_t before = chain.size() > 1 ? chain[chain.size()-2] : kNone;
+        double near = limit;
+        for (auto [j,total] : sum[x]) {
+            const double mean = total/(size[x]*size[j]);
+            if (size[x]+size[j] > largest || mean < near || (mean == near && y != kNone && j != before)) continue;
+            near = mean;
+            y = j;
+        }
+        if (y == kNone) chain.pop_back();  // merged already, or too far from every other group
+        else if (y != before) chain.push_back(y);
+        else {
+            chain.resize(chain.size()-2);
+            if (sum[x].size() > sum[y].size()) std::swap(x,y);
+            for (auto [j,total] : sum[x]) if (j != y) {
+                sum[j].erase(x);
+                sum[j][y] = sum[y][j] += total;
+            }
+            sum[y].erase(x);
+            sum[x].clear();
+            size[y] += size[x];
+            set.join(x,y);
+            todo.push_back(y);
+        }
+    }
+    return set;
 }
 
 void young_clades(const Context& c, const Calibration& cal, std::span<const uint32_t> members, std::vector<Group>& clades) {
@@ -618,51 +707,16 @@ void young_clades(const Context& c, const Calibration& cal, std::span<const uint
         const uint32_t s = c.species(members[b]);
         for (end = b+1; end < members.size() && c.species(members[end]) == s; ++end) {}
         auto run = members.subspan(b,end-b);
-        const uint32_t k = run.size();
-        std::vector<std::map<uint32_t,double>> youth(k);  // sum of 2 - age over the pairs between two groups
-        std::vector<double> size(k,1);
-        for (uint32_t i = 0; i < k && k > 1; ++i) for (auto e : c.hits_in(run[i],s)) {
+        std::vector<std::map<uint32_t,double>> youth(run.size());  // 2 - age
+        for (uint32_t i = 0; i < run.size() && run.size() > 1; ++i) for (auto e : c.hits_in(run[i],s)) {
             auto it = std::lower_bound(run.begin(),run.end(),c.partner(e,run[i]));
             if (it != run.end() && *it == c.partner(e,run[i]) && c.significant(e) && cal.age(c,e) < 2)
                 youth[i][uint32_t(it-run.begin())] = 2-cal.age(c,e);
         }
-        // Follow nearest neighbors until two groups are each other's nearest, and merge those.
-        Forest set(k);
-        std::vector<uint32_t> todo(k), chain;
-        std::iota(todo.begin(),todo.end(),0u);
-        while (!todo.empty() || !chain.empty()) {
-            if (chain.empty()) { chain.push_back(todo.back()); todo.pop_back(); }
-            uint32_t x = chain.back(), y = kNone;
-            const uint32_t before = chain.size() > 1 ? chain[chain.size()-2] : kNone;
-            double near = 1.5;
-            for (auto [j,sum] : youth[x])
-                if (double mean = sum/(size[x]*size[j]); mean > near || (mean == near && (y == kNone || j == before))) {
-                    near = mean;
-                    y = j;
-                }
-            if (y == kNone) chain.pop_back();  // merged already, or too old for every other group
-            else if (y != before) chain.push_back(y);
-            else {
-                chain.resize(chain.size()-2);
-                if (youth[x].size() > youth[y].size()) std::swap(x,y);
-                for (auto [j,sum] : youth[x]) if (j != y) {
-                    youth[j].erase(x);
-                    youth[j][y] = youth[y][j] += sum;
-                }
-                youth[y].erase(x);
-                youth[x].clear();
-                size[y] += size[x];
-                set.join(x,y);
-                todo.push_back(y);
-            }
-        }
+        const auto label = link_averages(std::move(youth),std::vector<double>(run.size(),1),1.5,kInf).labels();
         const size_t start = clades.size();
-        std::vector<uint32_t> id(k,kNone);
-        for (uint32_t i = 0; i < k; ++i) {
-            uint32_t root = set.find(i);
-            if (id[root] == kNone) { id[root] = uint32_t(clades.size()-start); clades.emplace_back(); }
-            clades[start+id[root]].push_back(run[i]);
-        }
+        clades.resize(start+1+*std::max_element(label.begin(),label.end()));
+        for (size_t i = 0; i < run.size(); ++i) clades[start+label[i]].push_back(run[i]);
     }
 }
 
@@ -738,20 +792,17 @@ std::vector<uint32_t> flow_clusters(const Neighbors& adj, double inflation, int 
 }
 
 Partition resolve_groups(const Context& c, Calibration& cal, const Graph& g) {
-    auto drafts = draft_clusters(c,cal,g);
-    auto unit_of = merge_drafts(c,cal,g,drafts);
+    double clock = seconds();
+    const auto drafts = draft_clusters(c,cal,g);
+    report("stage4a-flow",clock);
 
-    // Every leaf clade is represented by its member with the highest total score.
-    Units u{{},std::vector<uint32_t>(c.R,kNone),std::vector<uint32_t>(c.R)};
-    std::vector<std::vector<const Group*>> clades;
-    std::vector<uint32_t> unit_id(drafts.size(),kNone);
-    for (uint32_t d = 0; d < drafts.size(); ++d) {
-        uint32_t& id = unit_id[unit_of[d]];
-        if (id == kNone) { id = uint32_t(clades.size()); clades.emplace_back(); }
-        for (auto& clade : drafts[d].clades) clades[id].push_back(&clade);
-    }
+    // Units in order of decreasing size. Every leaf clade is represented by its member with the
+    // highest total score.
+    const auto unit_of = merge_drafts(c,cal,g,drafts);
+    std::vector<std::vector<const Group*>> clades(drafts.empty() ? 0 : 1+*std::max_element(unit_of.begin(),unit_of.end()));
+    for (uint32_t d = 0; d < drafts.size(); ++d) for (auto& clade : drafts[d].clades) clades[unit_of[d]].push_back(&clade);
     std::stable_sort(clades.begin(),clades.end(),[](auto& a, auto& b) { return a.size() > b.size(); });
-    u.leaves.resize(clades.size());
+    Units u{std::vector<Group>(clades.size()),std::vector<uint32_t>(c.R,kNone),std::vector<uint32_t>(c.R)};
     #pragma omp parallel for schedule(dynamic,16) num_threads(c.threads)
     for (uint32_t k = 0; k < clades.size(); ++k) for (auto clade : clades[k]) {
         uint32_t leaf = clade->front();
@@ -765,16 +816,20 @@ Partition resolve_groups(const Context& c, Calibration& cal, const Graph& g) {
         u.index[leaf] = uint32_t(u.leaves[k].size());
         u.leaves[k].push_back(leaf);
     }
+    report("stage4b-units",clock);
 
     const size_t multi = std::partition_point(clades.begin(),clades.end(),[](auto& k) { return k.size() > 1; })-clades.begin();
     std::vector<GeneTree> trees(multi);
+    std::vector<std::vector<GeneTree>> replicates(multi);
     auto grow = [&](size_t k) {
-        trees[k] = grow_tree(c,cal,u,uint32_t(k));
-        for (auto clade : clades[k]) {
+        replicates[k] = grow_trees(c,cal,u,uint32_t(k));
+        for (auto& tree : replicates[k]) for (auto clade : clades[k]) {
             double size = 0;
             for (auto r : *clade) size += c.copies[r];
-            trees[k].size.push_back(size);
+            tree.size.push_back(size);
         }
+        trees[k] = std::move(replicates[k].front());
+        replicates[k].erase(replicates[k].begin());
     };
     // A unit with more than one thread's share of the leaves runs alone, with parallel loops inside.
     size_t left = 0, alone = 0;
@@ -785,25 +840,76 @@ Partition resolve_groups(const Context& c, Calibration& cal, const Graph& g) {
     }
     #pragma omp parallel for schedule(dynamic) num_threads(c.threads)
     for (size_t k = alone; k < multi; ++k) grow(k);
-    std::vector<Cut> cuts(multi);
-    auto cut_all = [&] {
-        #pragma omp parallel for schedule(dynamic,16) num_threads(c.threads)
-        for (size_t k = 0; k < multi; ++k) cuts[k] = cut_tree(trees[k],cal);
-    };
-    if (c.S > 2 && multi) {
-        refine_root(cal,trees,c.threads);
-        refine_rate_sd(cal,trees);
-        cut_all();
-        refine_loss(cal,trees,cuts);
+    report("stage4c-trees",clock);
+
+    // With one species there is no root, and every unit stays together.
+    std::vector<std::vector<uint32_t>> cuts(multi);
+    for (size_t k = 0; k < multi; ++k) cuts[k].assign(clades[k].size(),0);
+    if (c.S > 1 && multi) {
+        // The best cuts would count every doubtful duplication on the same side, and the rates would
+        // drift that way. With odds drawn from the logistic distribution, a cut occurs as often as
+        // its probability says.
+        auto refine = [&](Calibration& m) {
+            refine_ages(m,trees);
+            const int draws = multi < 1000 ? 4 : 1;  // per tree
+            for (int round = 0; round < 4; ++round) {
+                CopyTable table;
+                for (int draw = 0; draw < draws; ++draw) {
+                    #pragma omp parallel for schedule(dynamic,4) num_threads(c.threads)
+                    for (size_t k = 0; k < multi; ++k) {
+                        const double part = std::fmod(double(k+1)*0.6180339887498949,1.0), u = std::clamp((draw+part)/draws,1e-6,1-1e-6);
+                        cuts[k] = cut_tree(trees[k],m,std::log(u/(1-u)));
+                    }
+                    count_copies(trees,cuts,c.S,table);
+                }
+                refine_history(m,table,draws);
+            }
+        };
+        // All roots with nearly the best score stay in play, each with its own rates. They share
+        // the replicate trees, so a cut that only one doubtful root demands finds few votes.
+        std::vector<uint32_t> roots(cal.roots.size());
+        std::iota(roots.begin(),roots.end(),0u);
+        std::stable_sort(roots.begin(),roots.end(),[&](uint32_t a, uint32_t b) { return cal.roots[a].score < cal.roots[b].score; });
+        std::vector<Calibration> models;
+        std::vector<double> share;  // cumulative
+        for (auto v : roots) {
+            const double gap = cal.roots[v].score-cal.roots[roots[0]].score;
+            if (models.size() == kMaxRoots || gap >= kRootGap) break;
+            models.push_back(cal);
+            models.back().set_root(v);
+            refine(models.back());
+            share.push_back((share.empty() ? 0 : share.back())+std::exp(-gap));
+        }
+        cal = models[0];
+        report("stage4d-root",clock);
+        for (size_t m = 0; m < models.size(); ++m) {
+            std::string side[2];
+            for (uint32_t s = 0; s < c.S; ++s) side[models[m].species.side[s]-1] += " "+c.ds.species_names[s];
+            std::fprintf(stderr,"  species root %.2f:%s |%s; D_root %.2f, root age %.2f, rate sd %.2f, old paralogs %.2f\n",
+                         (share[m]-(m ? share[m-1] : 0))/share.back(),side[0].c_str(),side[1].c_str(),
+                         models[m].D_root,models[m].root_age,models[m].sigma_rate,models[m].history.old);
+        }
+        #pragma omp parallel for schedule(dynamic,4) num_threads(c.threads)
+        for (size_t k = 0; k < multi; ++k) {
+            cuts[k] = cut_tree(trees[k],cal);
+            const size_t trials = replicates[k].size();
+            if (!trials) continue;
+            std::vector<std::vector<uint32_t>> labels(2,cuts[k]);  // the tree of all columns counts twice
+            for (size_t b = 0; b < trials; ++b) {
+                const double at = (double(b)+0.5)/double(trials)*share.back();
+                labels.push_back(cut_tree(replicates[k][b],models[size_t(std::upper_bound(share.begin(),share.end()-1,at)-share.begin())]));
+            }
+            cuts[k] = vote(labels);
+        }
+        report("stage4e-dp",clock);
     }
-    cut_all();
 
     Partition part{std::vector<uint32_t>(c.R),std::vector<uint32_t>(c.R)};
     uint32_t groups = 0;
     for (size_t k = 0; k < clades.size(); ++k) {
         uint32_t used = 1;
         for (size_t l = 0; l < clades[k].size(); ++l) {
-            uint32_t id = k < multi ? cuts[k].group[l] : 0;
+            const uint32_t id = k < multi ? cuts[k][l] : 0;
             used = std::max(used,id+1);
             for (auto r : *clades[k][l]) { part.group[r] = groups+id; part.unit[r] = uint32_t(k); }
         }

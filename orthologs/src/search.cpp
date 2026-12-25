@@ -1,20 +1,23 @@
 #include "common.hpp"
 #include <algorithm>
-#include <cmath>
+#include <bit>
 #include <cstddef>
+#include <cstdio>
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 #include <omp.h>
 #include <span>
 #include <tuple>
 
 namespace orthocrest {
 namespace detail {
-void score_batch(const Dataset&, uint32_t, const uint32_t*, const int*, int, int, const int*, AlignDetail*, bool*);
+void banded_batch(const Dataset&, uint32_t, const uint32_t*, const int*, int, int, AlignDetail*, bool*);
 namespace {
 using Hits = std::vector<Aln>;
 struct Candidate {
-    uint32_t x, y;
-    int diag, merit;
-    auto key() const { return std::pair{x,y}; }
+    uint32_t y;
+    int diag, merit, band = 48;
 };
 using Pairs = std::vector<Candidate>;
 
@@ -31,54 +34,57 @@ std::vector<T> collect(std::vector<std::vector<T>>& parts) {
     return all;
 }
 
-void canonicalize(Pairs& pairs) {
-    for (auto& p : pairs) if (p.x > p.y) {
-        std::swap(p.x,p.y);
-        p.diag = -p.diag;
+using Lists = std::vector<Pairs>;
+using HitLists = std::vector<Hits>;
+
+// Move reverse proposals to the lower endpoint. The source lists are
+// already partitioned by query, so only short, independent sorts remain.
+void canonicalize(Lists& lists, int threads) {
+    for (uint32_t x = 0; x < lists.size(); ++x) {
+        auto& v = lists[x];
+        size_t n = 0;
+        for (auto p : v) {
+            if (p.y < x) lists[p.y].push_back({x,-p.diag,p.merit,p.band});
+            else v[n++] = p;
+        }
+        v.resize(n);
     }
-    std::sort(pairs.begin(),pairs.end(),[](auto& a, auto& b) {
-        if (a.key() != b.key()) return a.key() < b.key();
-        return a.merit != b.merit ? a.merit > b.merit : a.diag < b.diag;
-    });
-    auto end = std::unique(pairs.begin(),pairs.end(),[](auto& a, auto& b) { return a.key() == b.key(); });
-    pairs.erase(end,pairs.end());
+    #pragma omp parallel for schedule(dynamic,64) num_threads(threads)
+    for (auto& v : lists) {
+        std::sort(v.begin(),v.end(),[](auto& a, auto& b) {
+            if (a.y != b.y) return a.y < b.y;
+            return a.merit != b.merit ? a.merit > b.merit : a.diag < b.diag;
+        });
+        v.erase(std::unique(v.begin(),v.end(),[](auto& a, auto& b) { return a.y == b.y; }),v.end());
+    }
 }
 
 uint16_t small(uint32_t n) { return uint16_t(std::min(n,65535u)); }
 
-void score(const Dataset& d, std::span<const Candidate> pairs, int band, Hits& hits, bool screen = false) {
+void score(const Dataset& d, uint32_t x, std::span<const Candidate> pairs, int band, Hits& hits) {
     if (pairs.empty()) return;
-    uint32_t x = pairs.front().x;
     const auto& q = d.proteins[x];
-    double limit = band ? 10 : 20;
+    constexpr double limit = 10;
     Pairs retry;
     for (size_t i = 0; i < pairs.size(); i += 16) {
         int n = std::min<size_t>(16,pairs.size()-i);
         uint32_t ys[16];
-        int diag[16], cut[16];
+        int diag[16];
         AlignDetail a[16];
-        bool edge[16];
+        bool edge[16]{};
         for (int l = 0; l < n; ++l) {
             ys[l] = pairs[i+l].y;
             diag[l] = pairs[i+l].diag;
-            const auto& p = d.proteins[ys[l]];
-            double space = std::max(double(q.length)*d.species_residues[p.species],
-                                    double(p.length)*d.species_residues[q.species]);
-            // Leave room for rounding the final E-value to float at the boundary.
-            cut[l] = std::max(22,int(std::ceil(std::log(std::max(1.,.041*space/limit))/.267-1e-6)));
         }
-        score_batch(d,x,ys,diag,n,band,screen ? nullptr : cut,a,edge);
+        if (band) banded_batch(d,x,ys,diag,n,band,a,edge);
+        else for (int l = 0; l < n; ++l) a[l] = align_pair_exact(d,x,ys[l],true,true);
         for (int l = 0; l < n; ++l) {
             const auto& r = a[l];
             if (edge[l] && band < 192) {
                 retry.push_back(pairs[i+l]);
                 continue;
             }
-            if (r.score < cut[l]) continue;
-            if (screen) {
-                retry.push_back(pairs[i+l]);
-                continue;
-            }
+            if (r.score < 22) continue;
             auto y = ys[l];
             const auto& p = d.proteins[y];
             float e = std::max(compute_evalue(r.score,q.length,d.species_residues[p.species]),
@@ -90,11 +96,11 @@ void score(const Dataset& d, std::span<const Candidate> pairs, int band, Hits& h
                             small(r.ye),small(r.aligned_len),small(r.identical),r.mask_x,r.mask_y});
         }
     }
-    if (!retry.empty()) score(d,retry,2*band,hits);
+    if (!retry.empty()) score(d,x,retry,std::min(192,2*band),hits);
 }
 
-void finish(Hits& h, SearchStats& stats) {
-    std::sort(h.begin(),h.end(),[](auto& a, auto& b) { return std::tie(a.x,a.y) < std::tie(b.x,b.y); });
+void finish(Hits& h, SearchStats& stats, bool sorted = false) {
+    if (!sorted) std::sort(h.begin(),h.end(),[](auto& a, auto& b) { return std::tie(a.x,a.y) < std::tie(b.x,b.y); });
     // Include the alignment padding in the byte-for-byte reproducibility guarantee.
     for (auto& a : h) {
         auto p = reinterpret_cast<unsigned char*>(&a);
@@ -103,6 +109,102 @@ void finish(Hits& h, SearchStats& stats) {
     stats.alignments_kept = h.size();
 }
 
+#ifdef __AVX2__
+// A symbol combines a residue with its observed local composition offset.
+// Build the substitution vectors once per length-sorted target block, then
+// reuse them for every longer query. Signed bytes represent scores 0..255
+// shifted by -128. Saturation always passes the screen for a full rescore.
+struct Symbols {
+    std::vector<uint16_t> code;
+    std::vector<int8_t> table;
+    int count;
+    explicit Symbols(const Dataset& d) : code(d.seq_pool.size()) {
+        int ids[AA_ALPHABET*256]{};
+        std::vector<int> alphabet{0};
+        for (auto x : d.unique_reps) {
+            auto& p = d.proteins[x];
+            for (uint32_t j = p.offset; j < p.offset+p.length; ++j) {
+                int key = 256*d.seq_pool[j]+128+d.comp_bias_pool[j];
+                if (!ids[key]) {
+                    ids[key] = alphabet.size();
+                    alphabet.push_back(key);
+                }
+                code[j] = ids[key];
+            }
+        }
+        count = alphabet.size();
+        table.resize(alphabet.size()*alphabet.size(),-128);
+        for (size_t a = 1; a < alphabet.size(); ++a) {
+            for (size_t b = 1; b < alphabet.size(); ++b) {
+                int u = alphabet[a], v = alphabet[b], s = u%256+v%256-256;
+                table[a*alphabet.size()+b] = BLOSUM62[u/256][v/256]+(s < 0 ? s-2 : s+2)/4;
+            }
+        }
+    }
+};
+
+struct BlockVector { __m256i v; };
+using ScreenHits = std::vector<std::pair<uint32_t,uint32_t>>;
+
+void screen_block(const Dataset& d, const Symbols& symbols, std::span<const uint32_t> ids,
+                  int first, int last, ScreenHits& passed) {
+    if (first >= last) return;
+    const int width = d.proteins[ids[last-1]].length;
+    if (!width) return;
+    const int count = symbols.count;
+    std::vector<BlockVector> table(size_t(width)*count);
+    for (int l = 0; l < 32; ++l) {
+        auto& p = d.proteins[ids[std::min(first+l,last-1)]];
+        for (int j = 0; j < width; ++j) {
+            int v = unsigned(j) < p.length ? symbols.code[p.offset+j] : 0;
+            for (int a = 1; a < count; ++a)
+                reinterpret_cast<int8_t*>(&table[size_t(a)*width+j])[l] = symbols.table[a*count+v];
+        }
+    }
+    const auto zero = _mm256_set1_epi8(-128);
+    const auto open = _mm256_set1_epi8(GAP_OPEN+GAP_EXT), ext = _mm256_set1_epi8(GAP_EXT);
+    std::vector<BlockVector> rows(2*width);
+    auto h = rows.data(), f = h+width;
+    for (size_t t = first+1; t < ids.size(); ++t) {
+        const auto& q = d.proteins[ids[t]];
+        auto seq = symbols.code.data()+q.offset;
+        std::fill(rows.begin(),rows.end(),BlockVector{zero});
+        auto best = zero;
+        for (uint32_t i = 0; i < q.length; i += 2) {
+            const auto p = table.data()+size_t(seq[i])*width;
+            const auto r = table.data()+size_t(seq[i+1])*width;
+            auto e1 = zero, e2 = zero, diag = zero, last_h = zero;
+            #pragma GCC unroll 2
+            for (int k = 0; k < width; ++k) {
+                auto d1 = _mm256_adds_epi8(diag,p[k].v);
+                auto d2 = _mm256_adds_epi8(last_h,r[k].v);
+                diag = h[k].v;
+                auto v = f[k].v;
+                last_h = _mm256_max_epi8(e1,_mm256_max_epi8(d1,v));
+                auto gap = _mm256_subs_epi8(last_h,open);
+                v = _mm256_max_epi8(gap,_mm256_subs_epi8(v,ext));
+                e1 = _mm256_max_epi8(gap,_mm256_subs_epi8(e1,ext));
+                auto value = _mm256_max_epi8(e2,_mm256_max_epi8(d2,v));
+                gap = _mm256_subs_epi8(value,open);
+                f[k].v = _mm256_max_epi8(gap,_mm256_subs_epi8(v,ext));
+                e2 = _mm256_max_epi8(gap,_mm256_subs_epi8(e2,ext));
+                h[k].v = value;
+                best = _mm256_max_epi8(best,_mm256_max_epi8(last_h,value));
+            }
+        }
+        alignas(32) int8_t scores[32];
+        _mm256_store_si256((__m256i*)scores,best);
+        for (int k = first; k < std::min(int(t),last); ++k) {
+            auto& target = d.proteins[ids[k]];
+            int score = scores[k-first]+128;
+            if (score < 22 || compute_evalue(score,q.length,d.species_residues[target.species]) > 10 ||
+                compute_evalue(score,target.length,d.species_residues[q.species]) > 10) continue;
+            passed.push_back(std::minmax(q.id,target.id));
+        }
+    }
+}
+#endif
+
 Hits exhaustive(const Dataset& d, int threads, SearchStats& stats) {
     double start = omp_get_wtime();
     auto ids = d.unique_reps;
@@ -110,44 +212,29 @@ Hits exhaustive(const Dataset& d, int threads, SearchStats& stats) {
         return std::tie(d.proteins[a].length,a) < std::tie(d.proteins[b].length,b);
     });
     std::vector<Hits> parts(threads);
-    #pragma omp parallel num_threads(threads)
-    {
-        Pairs pairs;
-        #pragma omp for schedule(dynamic)
-        for (auto x : d.unique_reps) {
-            pairs.clear();
-            for (auto y : ids) if (x < y) pairs.push_back({x,y,0,0});
-            // Use two rolling rows for the screen. Rebatch passing lanes for traceback.
 #ifdef __AVX2__
-            constexpr bool screen = true;
-#else
-            constexpr bool screen = false;
+    Symbols symbols(d);
+    std::vector<ScreenHits> blocks((ids.size()+31)/32);
+    #pragma omp parallel for schedule(dynamic) num_threads(threads)
+    for (int i = 0; i < int(blocks.size()); ++i)
+        screen_block(d,symbols,ids,32*i,std::min(32*i+32,int(ids.size())-1),blocks[i]);
+    std::vector<Pairs> passed(d.proteins.size());
+    for (auto& block : blocks)
+        for (auto [x,y] : block) passed[x].push_back({y,0,0});
+    stats.filter_s = omp_get_wtime()-start;
+    start = omp_get_wtime();
 #endif
-            score(d,pairs,0,parts[omp_get_thread_num()],screen);
-        }
+    #pragma omp parallel for schedule(dynamic) num_threads(threads)
+    for (auto x : d.unique_reps) {
+#ifdef __AVX2__
+        auto& pairs = passed[x];
+#else
+        Pairs pairs;
+        for (auto y : ids) if (x < y) pairs.push_back({y,0,0});
+#endif
+        score(d,x,pairs,0,parts[omp_get_thread_num()]);
     }
     auto hits = collect(parts);
-    // A marginal pair qualifies if it ranks high enough from either endpoint.
-    std::vector<std::vector<uint32_t>> adj(d.proteins.size());
-    std::vector<bool> keep(hits.size());
-    for (size_t i = 0; i < hits.size(); ++i) {
-        adj[hits[i].x].push_back(i);
-        adj[hits[i].y].push_back(i);
-    }
-    for (auto x : ids) {
-        std::vector<int> rank(d.species_names.size());
-        auto other = [&](auto i) { return hits[i].x ^ hits[i].y ^ x; };
-        std::sort(adj[x].begin(),adj[x].end(),[&](auto i, auto j) {
-            return hits[i].score != hits[j].score ? hits[i].score > hits[j].score : other(i) < other(j);
-        });
-        for (auto i : adj[x]) {
-            auto s = d.proteins[other(i)].species;
-            if (++rank[s] <= (s == d.proteins[x].species ? 40 : 12) || hits[i].evalue <= 10) keep[i] = true;
-        }
-    }
-    size_t n = 0;
-    for (size_t i = 0; i < hits.size(); ++i) if (keep[i]) hits[n++] = hits[i];
-    hits.resize(n);
     stats.candidates_scored = ids.empty() ? 0 : ids.size()*(ids.size()-1)/2;
     finish(hits,stats);
     stats.align_s = omp_get_wtime()-start;
@@ -155,226 +242,380 @@ Hits exhaustive(const Dataset& d, int threads, SearchStats& stats) {
 }
 
 constexpr uint8_t reduced[21] = {0,1,2,2,3,4,4,5,6,7,8,1,8,9,10,11,11,9,9,7,255};
-constexpr int shape[2][8] = {{0,1,3,5,7,8,10,12},{0,2,3,4,6,9,11,12}};
-struct Index {
-    std::vector<uint32_t> begin, targets;
-    std::vector<uint8_t> count;
-    int span;
+constexpr int primary[] = {0,2,3,6,9,11};
+constexpr int secondary[] = {0,1,5,8,11};
+constexpr int span = 12, bins = 1024, groups = 4096;
+using Words = std::vector<uint64_t>;
+struct Bin {
+    std::vector<uint32_t> positions;
+    std::vector<uint32_t> offsets;
 };
 
-Index build_index(const Dataset& d, const std::vector<uint8_t>& code, const int* pattern,
-                  int weight, int threads) {
-    constexpr int bins = 4096, cap = 24;
-    int span = pattern[weight-1]+1;
-    std::vector<std::vector<uint64_t>> chunks(bins*threads);
+// Partition the spaced words by their low bits. The odd multiplier
+// permutes the 22-bit key space, so the counting sort needs no collision test.
+template<auto& shape>
+std::vector<Bin> build_index(const Dataset& d, const std::vector<uint32_t>& ids,
+                             const uint8_t* code, int threads) {
+    std::vector<Words> chunks(bins*threads);
     #pragma omp parallel for num_threads(threads) schedule(static)
-    for (auto x : d.unique_reps) {
+    for (auto x : ids) {
         auto& p = d.proteins[x];
         auto bucket = chunks.data()+omp_get_thread_num()*bins;
         for (int i = 0; i+span <= int(p.length); ++i) {
-            uint32_t pos = p.offset+i, key = 0;
-            int k = 0;
-            for (; k < weight; ++k) {
-                auto c = code[pos+pattern[k]];
-                if (c == 255) break;
+            uint32_t pos = p.offset+i, key = 0, mask = 0;
+            for (int k : shape) {
+                auto c = code[pos+k];
+                mask |= c;
                 key = 12*key+c;
             }
-            if (k < weight) continue;
-            key *= 2654435761u;
-            bucket[key>>20].push_back((uint64_t(key)<<32)|pos);
+            if (mask & 128) continue;
+            key = (key*2654435761u) & (bins*groups-1);
+            bucket[key%bins].push_back((uint64_t(key/bins)<<32)|pos);
         }
     }
-    std::vector<uint32_t> start(bins+1);
-    for (int b = 0; b < bins; ++b) {
-        start[b+1] = start[b];
-        for (int t = 0; t < threads; ++t) start[b+1] += chunks[t*bins+b].size();
-    }
-    Index idx;
-    idx.span = span;
-    idx.begin.resize(code.size());
-    idx.count.resize(code.size());
-    idx.targets.resize(start.back());
+    std::vector<Bin> index(bins);
     #pragma omp parallel for schedule(dynamic) num_threads(threads)
     for (int b = 0; b < bins; ++b) {
-        std::vector<uint64_t> v;
-        v.reserve(start[b+1]-start[b]);
+        auto& bin = index[b];
+        auto& offsets = bin.offsets;
+        offsets.resize(groups+1);
+        for (int t = 0; t < threads; ++t)
+            for (auto word : chunks[t*bins+b]) ++offsets[1+(word>>32)];
+        for (int k = 1; k <= groups; ++k) offsets[k] += offsets[k-1];
+        bin.positions.resize(offsets.back());
+        auto cursor = offsets;
         for (int t = 0; t < threads; ++t) {
-            auto& part = chunks[t*bins+b];
-            v.insert(v.end(),part.begin(),part.end());
+            auto& chunk = chunks[t*bins+b];
+            for (auto word : chunk) bin.positions[cursor[word>>32]++] = word;
+            Words().swap(chunk);
         }
-        std::sort(v.begin(),v.end());
-        auto group_end = [&](size_t i, size_t stop) {
-            size_t j = i+1;
-            while (j < stop && (v[j]>>32) == (v[i]>>32)) ++j;
-            return j;
-        };
-        for (size_t i = 0, end; i < v.size(); i = end) {
-            end = group_end(i,v.size());
-            if (end-i <= 1) continue;
-            if (end-i > cap) {
-                // Padding separates flanks of adjacent proteins. Split common keys more finely.
-                for (size_t j = i; j < end; ++j) {
-                    uint32_t pos = v[j], f = code[pos+span];
-                    if (end-i > 96) f = 256*f+(pos ? code[pos-1] : 255);
-                    if (end-i > 1024) f = 256*f+code[pos+span+1];
-                    v[j] = (uint64_t(f)<<32)|pos;
-                }
-                std::sort(v.begin()+i,v.begin()+end);
+    }
+    return index;
+}
+
+#ifdef __AVX2__
+struct Window { __m256i letters; };
+Window window(const uint8_t* code) {
+    return {_mm256_loadu_si256((const __m256i*)(code-10))};
+}
+uint32_t matches(Window a, Window b) {
+    auto valid = _mm256_min_epu8(a.letters,_mm256_set1_epi8(-2));
+    return _mm256_movemask_epi8(_mm256_cmpeq_epi8(valid,b.letters));
+}
+#else
+using Window = const uint8_t*;
+Window window(const uint8_t* code) { return code-10; }
+uint32_t matches(Window a, Window b) {
+    uint32_t mask = 0;
+    for (int k = 0; k < 32; ++k) if (a[k] != 255 && a[k] == b[k]) mask |= 1u<<k;
+    return mask;
+}
+#endif
+
+// Compare each unordered pair once, in cache. For very common words place
+// similar flanks next to each other, using a position hash to break ties so
+// a long repeat or the first species cannot occupy the entire sample.
+template<auto& shape>
+void flank_filter(Bin& bin, const uint8_t* code, const std::vector<uint32_t>& owner,
+                  int threshold, Words* output) {
+    std::vector<Window> windows;
+    Words order;
+    for (int k = 0; k < groups; ++k) {
+        int n = bin.offsets[k+1]-bin.offsets[k];
+        if (n < 2) continue;
+        auto pos = bin.positions.data()+bin.offsets[k];
+        bool common = n > 192;
+        if (common) {
+            order.clear();
+            for (int i = 0; i < n; ++i) {
+                auto p = pos[i];
+                auto s = code+p;
+                uint32_t key = (s[1]&15)<<12 | (s[7]&15)<<8 | (s[4]&15)<<4 | (s[10]&15);
+                order.push_back((uint64_t(key)<<48) | (uint64_t((p*2654435761u)>>16)<<32) | p);
             }
-            for (size_t j = i, k; j < end; j = k) {
-                k = group_end(j,end);
-                if (k-j < 2) continue;
-                uint32_t at = start[b]+j;
-                int n = std::min<size_t>(cap,k-j);
-                for (int l = 0; l < n; ++l) idx.targets[at+l] = v[j+(2*l+1)*(k-j)/(2*n)];
-                for (size_t l = j; l < k; ++l) {
-                    uint32_t pos = v[l];
-                    idx.begin[pos] = at;
-                    idx.count[pos] = n;
-                }
+            std::sort(order.begin(),order.end());
+            for (int i = 0; i < n; ++i) pos[i] = order[i];
+        }
+        windows.resize(n);
+        for (int i = 0; i < n; ++i) windows[i] = window(code+pos[i]);
+        for (int i = 0; i < n; ++i) {
+            auto a = windows[i];
+            int end = common ? std::min(n,i+49) : n;
+            for (int j = i+1; j < end; ++j) {
+                unsigned bits = matches(a,windows[j]);
+                if (std::popcount(bits) < threshold) continue;
+                // Emit the first of overlapping seeds on a diagonal. Retain
+                // periodic anchors in case the earlier bucket was sampled.
+                unsigned earlier = bits;
+                for (int offset : shape) earlier &= bits>>offset;
+                if ((earlier & 1023) && (pos[i]&31)) continue;
+                auto [u,v] = std::minmax(pos[i],pos[j]);
+                auto x = owner[u/SEQ_PAD];
+                if (owner[v/SEQ_PAD] != x) output[x%bins].push_back((uint64_t(u)<<32)|v);
             }
         }
     }
-    return idx;
 }
 
-// Score a 48-residue window around the seed. Extend promising diagonals
-// until the running score drops 18 points below the best endpoint.
-int ungapped(const uint8_t* a, const uint8_t* b, int left, int right, int span, int& covered) {
+// Extend both arms of a surviving seed until they lose 22 points.
+int ungapped(const uint8_t* a, const uint8_t* b, int left, int right, int& lo, int& hi) {
     int seed = 0;
     for (int k = 0; k < span; ++k) seed += BLOSUM62[a[k]][b[k]];
-    int radius = (48-span)/2;
     auto extend = [&](int from, int step, int stop, int& end) {
         int best = 0, score = 0;
         for (int k = 0; k < stop; ++k, from += step) {
             score += BLOSUM62[a[from]][b[from]];
             if (score > best) { best = score; end = k+1; }
-            if (best-score > 18 || (k == radius && seed+best < 24)) break;
+            if (best-score > 22) break;
         }
         return best;
     };
-    int unused = 0;
-    return seed+extend(-1,-1,left,unused)+extend(span,1,right-span,covered);
+    return seed+extend(-1,-1,left,lo)+extend(span,1,right-span,hi);
 }
 
-Pairs select_pairs(const Dataset& d, int threads, SearchStats& stats) {
+bool stronger(const Candidate& a, const Candidate& b) {
+    return a.merit != b.merit ? a.merit > b.merit : a.y < b.y;
+}
+
+// Independent segments on either side of an insertion predict a diagonal
+// shift. Reject competing offsets through the same repeated domain.
+struct Anchor {
+    int merit, diag, lo, hi;
+    int second, offset;
+
+    void add(int score, int shift, int begin, int end) {
+        int gap = std::abs(shift-diag);
+        bool separate = (end <= lo+12 && end+shift <= lo+diag+12) ||
+                        (hi <= begin+12 && hi+diag <= begin+shift+12);
+        bool support = gap && gap <= 372 && separate && std::min(merit,score) > gap+30;
+        if (score > merit) {
+            if (shift != diag) {
+                second = support ? merit : 0;
+                offset = diag;
+            }
+            merit = score;
+            diag = shift;
+            lo = begin;
+            hi = end;
+        } else if (support && score > second) {
+            second = score;
+            offset = shift;
+        }
+    }
+
+    Candidate candidate(uint32_t y) const {
+        if (!second) return {y,diag,merit,16};
+        int delta = std::abs(diag-offset);
+        int band = delta <= 20 ? 16 : delta <= 52 ? 32 : delta <= 116 ? 64 : 192;
+        return {y,(diag+offset)/2,merit+second-delta-GAP_OPEN,band};
+    }
+};
+
+template<auto& shape>
+void seed_pass(const Dataset& d, const std::vector<uint32_t>& ids, const uint8_t* code,
+               const std::vector<uint32_t>& owner, int threads, int flank, int minimum,
+               Lists& direct, SearchStats& stats) {
     double start = omp_get_wtime();
-    std::vector<uint8_t> code(d.seq_pool.size(),255);
+    auto index = build_index<shape>(d,ids,code,threads);
+    stats.index_s += omp_get_wtime()-start;
+    std::vector<Words> anchors(threads*bins);
+    #pragma omp parallel for schedule(static) num_threads(threads)
+    for (auto& bin : index) {
+        flank_filter<shape>(bin,code,owner,flank,anchors.data()+omp_get_thread_num()*bins);
+        bin = {};
+    }
+    uint64_t checks = 0;
+    #pragma omp parallel num_threads(threads) reduction(+:checks)
+    {
+        std::vector<Anchor> best(d.proteins.size());
+        std::vector<Words> by_query(d.proteins.size()/bins+1);
+        std::vector<uint32_t> touched;
+        #pragma omp for schedule(dynamic)
+        for (int b = 0; b < bins; ++b) {
+            for (int t = 0; t < threads; ++t) {
+                auto& part = anchors[t*bins+b];
+                for (auto pair : part) by_query[owner[(pair>>32)/SEQ_PAD]/bins].push_back(pair);
+                Words().swap(part);
+            }
+            for (uint32_t x = b; x < d.proteins.size(); x += bins) {
+                auto& q = d.proteins[x];
+                auto& words = by_query[x/bins];
+                if (words.empty()) continue;
+                if constexpr (std::size(shape) == 5) {
+                    for (auto p : direct[x]) best[p.y].merit = -1;
+                }
+                for (size_t k = 0; k < words.size(); ++k) {
+                    if (k+12 < words.size()) {
+                        uint32_t next = words[k+12], y = owner[next/SEQ_PAD];
+                        __builtin_prefetch(d.seq_pool.data()+next);
+                        __builtin_prefetch(&best[y]);
+                        __builtin_prefetch(&d.proteins[y]);
+                    }
+                    auto pair = words[k];
+                    uint32_t u = pair>>32, v = pair, y = owner[v/SEQ_PAD];
+                    const auto& p = d.proteins[y];
+                    int i = u-q.offset, j = v-p.offset, diag = j-i;
+                    auto& r = best[y];
+                    if (r.merit < 0 || (r.diag == diag && i >= r.lo && i < r.hi)) continue;
+                    ++checks;
+                    int lo = 0, hi = 0;
+                    int s = ungapped(d.seq_pool.data()+u,d.seq_pool.data()+v,std::min(i,j),
+                                     std::min(q.length-i,p.length-j),lo,hi);
+                    if (s < minimum) continue;
+                    if (!r.merit) touched.push_back(y);
+                    r.add(s,diag,i-lo,i+span+hi);
+                }
+                words.clear();
+                if constexpr (std::size(shape) == 5)
+                    for (auto p : direct[x]) best[p.y].merit = 0;
+                for (auto y : touched) {
+                    auto& r = best[y];
+                    direct[x].push_back(r.candidate(y));
+                    r = {};
+                }
+                touched.clear();
+            }
+        }
+    }
+    stats.seed_pairs_checked += checks;
+}
+
+Lists select_pairs(const Dataset& d, int threads, SearchStats& stats) {
+    double start = omp_get_wtime();
+    std::vector<uint8_t> padded(d.seq_pool.size()+32,255);
+    auto code = padded.data()+16;
     std::vector<uint32_t> owner(d.seq_pool.size()/SEQ_PAD+1);
-    uint64_t residues = 0;
+    #pragma omp parallel for schedule(static) num_threads(threads)
     for (auto x : d.unique_reps) {
         auto& p = d.proteins[x];
-        residues += p.length;
         for (uint32_t i = 0; i < p.length; ++i) {
             uint32_t pos = p.offset+i;
             if (!d.mask_pool[pos]) code[pos] = reduced[d.seq_pool[pos]];
             owner[pos/SEQ_PAD] = x;
         }
     }
-    int weight = residues < 200000 ? 5 : residues < 3000000 ? 6 : residues < 25000000 ? 7 : 8;
-    Index idx[2];
-    for (int s = 0; s < 2; ++s) idx[s] = build_index(d,code,shape[s],weight,threads);
     stats.index_s = omp_get_wtime()-start;
-    start = omp_get_wtime();
-    uint64_t checks = 0;
-    std::vector<Pairs> parts(threads);
-    #pragma omp parallel num_threads(threads) reduction(+:checks)
+    stats.seed_pairs_checked = 0;
+    int flank = d.total_residues < 3000000 ? 10 : d.total_residues < 25000000 ? 12 : 13;
+    int minimum = d.total_residues < 3000000 ? 27 : d.total_residues < 25000000 ? 39 : 49;
+    Lists direct(d.proteins.size());
+    seed_pass<primary>(d,d.unique_reps,code,owner,threads,flank,minimum,direct,stats);
+    // A second, lighter shape is affordable on the sparse subgraph.
+    std::vector<int> degree(d.proteins.size());
+    for (auto x : d.unique_reps) for (auto p : direct[x]) if (p.merit >= 75) {
+        ++degree[x];
+        ++degree[p.y];
+    }
+    std::vector<uint32_t> sparse;
+    for (auto x : d.unique_reps) if (degree[x] < 3) sparse.push_back(x);
+    if (sparse.size() > 1)
+        seed_pass<secondary>(d,sparse,code,owner,threads,flank-1,minimum,direct,stats);
+    // Score once but apply quotas from both endpoints.
+    for (size_t x = direct.size(); x-- > 0; )
+        for (auto p : direct[x]) direct[p.y].push_back({uint32_t(x),-p.diag,p.merit,p.band});
+    #pragma omp parallel num_threads(threads)
     {
-        struct Best { int merit, diag, until; };
-        std::vector<Best> best(d.proteins.size());
         std::vector<Pairs> by_species(d.species_names.size());
-        std::vector<uint32_t> touched;
-        auto& pairs = parts[omp_get_thread_num()];
-        #pragma omp for schedule(dynamic,8)
+        #pragma omp for schedule(dynamic,32)
         for (auto x : d.unique_reps) {
-            const auto& q = d.proteins[x];
-            for (int i = 0; i < int(q.length); ++i) {
-                uint32_t pos = q.offset+i;
-                for (const auto& index : idx) {
-                    int n = index.count[pos];
-                    for (int k = 0; k < n; ++k) {
-                        uint32_t other = index.targets[index.begin[pos]+k], y = owner[other/SEQ_PAD];
-                        if (x == y) continue;
-                        const auto& p = d.proteins[y];
-                        int j = other-p.offset, diag = j-i;
-                        auto& b = best[y];
-                        if (b.merit && b.diag == diag && i < b.until) continue;
-                        ++checks;
-                        int covered = 0;
-                        int s = ungapped(d.seq_pool.data()+pos,d.seq_pool.data()+other,std::min(i,j),
-                                         std::min(q.length-i,p.length-j),index.span,covered);
-                        if (s < 21+6*(weight-5) || s <= b.merit) continue;
-                        if (!b.merit) touched.push_back(y);
-                        b = {s,diag,i+covered+1};
-                    }
-                }
-            }
-            for (auto y : touched) {
-                auto& b = best[y];
-                by_species[d.proteins[y].species].push_back({x,y,b.diag,b.merit});
-                b.merit = 0;
-            }
-            touched.clear();
+            auto& pairs = direct[x];
+            for (auto p : pairs) by_species[d.proteins[p.y].species].push_back(p);
+            pairs.clear();
             for (size_t s = 0; s < by_species.size(); ++s) {
                 auto& v = by_species[s];
-                int n = std::min<int>(v.size(),s == q.species ? 40 : 12);
-                std::partial_sort(v.begin(),v.begin()+n,v.end(),[](auto& a, auto& b) {
-                    return a.merit != b.merit ? a.merit > b.merit : a.y < b.y;
-                });
-                for (int k = 0; k < n && (k < 3 || v[k].merit*4 >= v[0].merit); ++k) pairs.push_back(v[k]);
+                int n = std::min<int>(v.size(),s == d.proteins[x].species ? 56 : 18);
+                std::partial_sort(v.begin(),v.begin()+n,v.end(),stronger);
+                int factor = s == d.proteins[x].species ? 6 : 4;
+                for (int k = 0; k < n && (k < 3 || int64_t(v[k].merit)*factor >= v[0].merit); ++k)
+                    pairs.push_back(v[k]);
                 v.clear();
             }
         }
     }
-    auto pairs = collect(parts);
-    canonicalize(pairs);
-    stats.seed_pairs_checked = checks;
-    stats.filter_s = omp_get_wtime()-start;
-    return pairs;
+    canonicalize(direct,threads);
+    stats.filter_s = omp_get_wtime()-start-stats.index_s;
+    return direct;
 }
 
-Hits align_candidates(const Dataset& d, const Pairs& pairs, int threads) {
-    std::vector<Hits> parts(threads);
-    std::vector<size_t> start;
-    for (size_t i = 0; i < pairs.size(); ++i)
-        if (!i || pairs[i].x != pairs[i-1].x) start.push_back(i);
-    start.push_back(pairs.size());
-    #pragma omp parallel for schedule(dynamic,4) num_threads(threads)
-    for (size_t i = 1; i < start.size(); ++i)
-        score(d,std::span(pairs).subspan(start[i-1],start[i]-start[i-1]),48,parts[omp_get_thread_num()]);
-    return collect(parts);
-}
-
-Pairs close_once(const Dataset& d, const Pairs& scored, const Hits& hits, int threads) {
-    std::vector<Pairs> adj(d.proteins.size());
-    for (auto& h : hits) if (h.evalue <= 1e-5f) {
+// Keep the closest neighbors and a route to each represented species.
+// A dense paralog group should not crowd all cross-species links out.
+Lists close_gaps(const Dataset& d, const Lists& scored, const HitLists& hits, int threads) {
+    Lists adj(d.proteins.size());
+    for (auto& row : hits) for (auto& h : row) if (h.evalue <= 1e-5f) {
         int diag = (h.yb-h.xb+h.ye-h.xe)/2;
-        adj[h.x].push_back({h.x,h.y,diag,h.score});
-        adj[h.y].push_back({h.y,h.x,-diag,h.score});
+        adj[h.x].push_back({h.y,diag,h.score});
+        adj[h.y].push_back({h.x,-diag,h.score});
     }
-    for (auto& v : adj) {
-        size_t n = std::min<size_t>(10,v.size());
-        std::partial_sort(v.begin(),v.begin()+n,v.end(),[](auto& a, auto& b) {
-            return a.merit != b.merit ? a.merit > b.merit : a.y < b.y;
-        });
-        v.resize(n);
-    }
-    std::vector<Pairs> parts(threads);
-    #pragma omp parallel for schedule(dynamic,64) num_threads(threads)
-    for (auto x : d.unique_reps) {
-        auto& extra = parts[omp_get_thread_num()];
-        for (auto& a : adj[x]) for (auto& b : adj[a.y]) {
-            if (x == b.y) continue;
-            extra.push_back({x,b.y,a.diag+b.diag,std::min(a.merit,b.merit)});
+    auto species = [&](uint32_t y) { return d.proteins[y].species; };
+    const size_t ns = d.species_names.size();
+    #pragma omp parallel num_threads(threads)
+    {
+        std::vector<int> seen(ns);
+        #pragma omp for schedule(dynamic,64)
+        for (auto& v : adj) {
+            std::fill(seen.begin(),seen.end(),0);
+            std::sort(v.begin(),v.end(),stronger);
+            size_t n = 0;
+            for (auto p : v) {
+                if (++seen[species(p.y)] <= 1 || n < 10) v[n++] = p;
+            }
+            v.resize(n);
         }
     }
-    auto extra = collect(parts);
-    canonicalize(extra);
-    auto it = scored.begin();
-    std::erase_if(extra,[&](const Candidate& c) {
-        while (it != scored.end() && it->key() < c.key()) ++it;
-        return it != scored.end() && it->key() == c.key();
-    });
+    Lists extra(d.proteins.size());
+    #pragma omp parallel num_threads(threads)
+    {
+        std::vector<uint32_t> stamp(d.proteins.size(),UINT32_MAX);
+        std::vector<int> covered(ns);
+        #pragma omp for schedule(dynamic,64)
+        for (auto x : d.unique_reps) {
+            if (adj[x].empty()) continue;
+            std::fill(covered.begin(),covered.end(),0);
+            for (auto& p : adj[x]) ++covered[species(p.y)];
+            bool missing = false;
+            for (size_t s = 0; s < ns; ++s) if (s != species(x) && !covered[s]) missing = true;
+            stamp[x] = x;
+            for (auto& p : scored[x]) stamp[p.y] = x;
+            for (auto& p : adj[x]) stamp[p.y] = x;
+            auto& v = extra[x];
+            int ia = 0;
+            for (auto& a : adj[x]) {
+                int ib = 0;
+                for (auto& b : adj[a.y]) {
+                    if (stamp[b.y] != x && ((ia < 10 && ib < 10) || !covered[species(b.y)])) {
+                        v.push_back({b.y,a.diag+b.diag,std::min(a.merit,b.merit)});
+                        stamp[b.y] = x;
+                    }
+                    if (missing && ia < 3 && ib < 3 && b.y != x) {
+                        for (auto& c : adj[b.y]) {
+                            if (stamp[c.y] == x || covered[species(c.y)]) continue;
+                            v.push_back({c.y,a.diag+b.diag+c.diag,std::min({a.merit,b.merit,c.merit})});
+                            stamp[c.y] = x;
+                        }
+                    }
+                    ++ib;
+                }
+                ++ia;
+            }
+            // Bound rescue work in families with many copies.
+            if (v.size() > 16) {
+                std::partial_sort(v.begin(),v.begin()+16,v.end(),[&](auto& a, auto& b) {
+                    bool ma = !covered[species(a.y)], mb = !covered[species(b.y)];
+                    return ma != mb ? ma : stronger(a,b);
+                });
+                v.resize(16);
+            }
+        }
+    }
+    canonicalize(extra,threads);
+    #pragma omp parallel for schedule(dynamic,64) num_threads(threads)
+    for (auto x : d.unique_reps) {
+        auto it = scored[x].begin();
+        std::erase_if(extra[x],[&](auto& p) {
+            while (it != scored[x].end() && it->y < p.y) ++it;
+            return it != scored[x].end() && it->y == p.y;
+        });
+    }
     return extra;
 }
 }
@@ -383,16 +624,33 @@ std::vector<Aln> seeded_search(const Dataset& d, int threads, SearchStats& stats
     stats.exhaustive = false;
     auto pairs = select_pairs(d,threads,stats);
     double start = omp_get_wtime();
-    auto hits = align_candidates(d,pairs,threads);
+    HitLists hits(d.proteins.size());
+    #pragma omp parallel for schedule(dynamic,4) num_threads(threads)
+    for (auto x : d.unique_reps) {
+        auto& v = pairs[x];
+        auto first = v.begin();
+        for (int band : {16,32,64,192}) {
+            auto split = std::partition(first,v.end(),[&](auto& p) { return p.band == band; });
+            score(d,x,std::span(first,split),band,hits[x]);
+            first = split;
+            if (first == v.end()) break;
+        }
+        std::sort(v.begin(),v.end(),[](auto& a, auto& b) { return a.y < b.y; });
+    }
     stats.align_s = omp_get_wtime()-start;
     start = omp_get_wtime();
-    auto extra = close_once(d,pairs,hits,threads);
-    auto recovered = align_candidates(d,extra,threads);
-    stats.candidates_scored = pairs.size()+extra.size();
-    hits.insert(hits.end(),recovered.begin(),recovered.end());
-    finish(hits,stats);
+    auto extra = close_gaps(d,pairs,hits,threads);
+    stats.candidates_scored = 0;
+    for (auto x : d.unique_reps) stats.candidates_scored += pairs[x].size()+extra[x].size();
+    #pragma omp parallel for schedule(dynamic,4) num_threads(threads)
+    for (auto x : d.unique_reps) {
+        score(d,x,extra[x],48,hits[x]);
+        std::sort(hits[x].begin(),hits[x].end(),[](auto& a, auto& b) { return a.y < b.y; });
+    }
+    auto result = collect(hits);
+    finish(result,stats,true);
     stats.closure_s = omp_get_wtime()-start;
-    return hits;
+    return result;
 }
 }
 
@@ -408,6 +666,9 @@ std::vector<Aln> run_stage1_search(const Dataset& d, int threads, SearchStats* s
     s.exhaustive = s.total_dp_cells <= 1000000000000ULL;
     threads = std::max(threads,1);
     auto result = s.exhaustive ? detail::exhaustive(d,threads,s) : detail::seeded_search(d,threads,s);
+    std::fprintf(stderr,"[stage1] mode=%s index=%.3fs filter=%.3fs align=%.3fs closure=%.3fs cands=%llu alns=%llu\n",
+                 s.exhaustive ? "exhaustive" : "seeded",s.index_s,s.filter_s,s.align_s,s.closure_s,
+                 (unsigned long long)s.candidates_scored,(unsigned long long)s.alignments_kept);
     if (stats) *stats = s;
     return result;
 }
