@@ -1,6 +1,5 @@
 // Stage 4: draft clusters, gene trees, alternative species roots, and the cuts between orthogroups.
 #include "stages25.hpp"
-#include <bit>
 #include <cstdio>
 #include <immintrin.h>
 #include <limits>
@@ -210,6 +209,7 @@ std::vector<GeneTree> grow_trees(const Context& c, const Calibration& cal, const
         const Walk w(g.tree);
         for (uint32_t v = w.n; v+1 < w.N; ++v) if (w.count[v]+1 < n) {
             const double across = g.geo.across[v], error = 0.4*across*std::sqrt(cal.noise(across,g.columns));
+            if (error <= 0) continue;  // no divergence, keep the uninformative edge error of 0.5
             g.tree.err[v] = std::max(0.01,0.5*std::erfc(std::max(0.0,edge_length(w,g.geo,v))/(std::sqrt(2.0)*error)));
         }
     }
@@ -294,11 +294,7 @@ std::vector<uint32_t> merge_drafts(const Context& c, const Calibration& cal, con
     for (size_t e = 0; e < c.aln.size(); ++e) {
         uint32_t x = c.rank_x(e), y = c.rank_y(e), a = owner[x], b = owner[y];
         if (a == b || g.cov[e] <= 0) continue;
-        auto vetoed = [&](uint32_t r) {
-            uint64_t m = c.mask(e,r);
-            return 2*std::popcount(m&g.veto[r]) > std::popcount(m);
-        };
-        if (vetoed(x) || vetoed(y)) continue;
+        if (g.vetoed(x,c.mask(e,x)) || g.vetoed(y,c.mask(e,y))) continue;
         double lam = std::clamp(cal.log_odds(c,e),-20.0,20.0);
         found[omp_get_thread_num()].push_back({std::min(a,b),std::max(a,b),float(1/(1+std::exp(lam)))});
     }

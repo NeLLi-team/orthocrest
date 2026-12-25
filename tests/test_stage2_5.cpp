@@ -3,6 +3,7 @@
 // alignments. Usage: test_stage2_5 [part of a test name]
 #include "stages25.hpp"
 #include <bit>
+#include <cfenv>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -427,6 +428,24 @@ void test_profile_alignment() {
     }
     const auto banded = align_to_profile(c,members,prof,bands);  // the narrowest bands that hold the paths
     for (uint32_t r = 0; r < c.R; ++r) CHECK(banded[r].score == want[r]);
+
+    // A short match near the end of a long profile needs more than a signed 16-bit column.
+    Profile long_profile;
+    long_profile.length = 33000;
+    long_profile.scores.assign(size_t(long_profile.length)*AA_ALPHABET,-4);
+    for (size_t k = long_profile.length-10; k < long_profile.length; ++k)
+        std::fill_n(&long_profile.scores[k*AA_ALPHABET],AA_ALPHABET,5);
+    const auto late = align_to_profile(c,{members.data(),1},long_profile,{});
+    CHECK(late[0].score == 50 && late[0].prof_end == long_profile.length && late[0].aligned_len == 10);
+
+    World conserved;
+    conserved.add(0,"long",random_sequence(rng,3300));
+    const auto seq = make_dataset(conserved,1);
+    Profile strong;
+    strong.length = 3300;
+    strong.scores.assign(size_t(strong.length)*AA_ALPHABET,10);
+    const auto high = align_to_profile(Context(seq,{},1),{members.data(),1},strong,{});
+    CHECK(high[0].score == 33000 && high[0].aligned_len == 3300);
 }
 
 
@@ -587,6 +606,15 @@ void test_duplications() {
     auto recent = named_groups(d,label,"wgd_");
     CHECK(recent.size() == 1 && recent.begin()->size() == 9);
     CHECK(named_groups(d,label,"bg").size() == 20);
+
+    // With no substitutions, internal edges have neither length nor sampling error.
+    World identical;
+    for (uint32_t i = 0; i < 6; ++i) identical.add(i,"p"+std::to_string(i),ancestor);
+    const auto same = make_dataset(identical,6);
+    std::feclearexcept(FE_ALL_EXCEPT);
+    const auto groups = groups_of(same,1);
+    CHECK(!std::fetestexcept(FE_INVALID | FE_DIVBYZERO));
+    CHECK(std::count(groups.begin(),groups.end(),groups.front()) == 6);
 }
 
 // Stage 5 alone: hand it a partition in which chosen proteins were left over.
@@ -628,7 +656,7 @@ void test_rescue() {
             }
             ++next;
         }
-        rescue(c,cal,part);
+        rescue(c,cal,build_graph(c,cal),part);
         return part.group;
     };
     auto together = [&](const std::vector<uint32_t>& group, const char* a, const char* b) { return group[rank(a)] == group[rank(b)]; };
@@ -642,6 +670,45 @@ void test_rescue() {
         for (auto name : {"bg105_s1","bg105_s1x","bg105_s1y"}) CHECK(together(group,name,"bg105_s2"));  // moves as a whole
         CHECK(!together(group,"bg106_s0","bg106_s1") && !together(group,"bg107_s0","bg107_s1"));         // members disagree
         for (auto name : {"bg103_s4","dup___s4","bg106_s1"}) CHECK(!together(group,"orphan",name));
+    }
+}
+
+void test_rescue_evidence() {
+    Random rng(72);
+    World w;
+    const auto root = random_sequence(rng,300);
+    w.add(0,"a",root);
+    w.add(0,"b",evolve(rng,root,0.35));
+    w.add(1,"c",root);
+    w.add(2,"d",root);
+    const Sequence fragment(root.begin(),root.begin()+100);
+    auto mosaic = random_sequence(rng,85);
+    mosaic.insert(mosaic.end(),fragment.begin(),fragment.end());
+    w.add(3,"mosaic",mosaic);
+    w.add(4,"fragment",fragment);
+    const auto d = make_dataset(w,5);
+    auto hits = run_stage1_search(d,4);
+    const Context c(d,hits,4);
+    auto cal = calibrate(c);
+    cal.species.reach.assign(c.S,0.5);
+    cal.rho.assign(c.R,1);
+    cal.rho[1] = 4;  // the leftover's own high rate would make an old split look recent
+    const auto pair = c.between(0,1);
+    CHECK(pair != kNone);
+    if (pair == kNone) return;
+    for (auto [age,observed] : {std::pair{0.4f,true}, std::pair{2.0f,true}, std::pair{2.0f,false}}) {
+        hits[pair].dist = age;
+        hits[pair].evalue = observed ? 1e-20f : 1.0f;
+        Partition part{{0,1,0,0,2,3},{0,1,0,0,2,3}};
+        auto graph = build_graph(c,cal);
+        rescue(c,cal,graph,part);
+        CHECK((part.group[1] == 0) == (!observed || age < 1));  // a full match can fill a missing hit
+        CHECK(part.group[4] != 0);  // one common domain, unrelated flank
+        CHECK(part.group[5] == 0);  // same domain covers the entire fragment
+        graph.veto[5] = UINT64_MAX;
+        Partition rejected{{0,1,0,0,2,3},{0,1,0,0,2,3}};
+        rescue(c,cal,graph,rejected);
+        CHECK(rejected.group[5] != 0);
     }
 }
 
@@ -937,7 +1004,7 @@ struct Stages {
         cal = calibrate(c);
         graph = build_graph(c,cal);
         before = after = resolve_groups(c,cal,graph);
-        rescue(c,cal,after);
+        rescue(c,cal,graph,after);
         elapsed = seconds()-start;
     }
     std::vector<uint32_t> labels() const {
@@ -1125,7 +1192,7 @@ int main(int argc, char** argv) {
         {"neighbor joining",test_neighbor_joining}, {"copy numbers",test_copy_numbers}, {"cuts",test_cuts},
         {"linkage",test_linkage}, {"profile alignment",test_profile_alignment}, {"species distances",test_species_distances},
         {"young clades",test_young_clades}, {"flow",test_flow}, {"bridges",test_bridges}, {"duplications",test_duplications},
-        {"rescue",test_rescue}, {"partition",test_partition}, {"species root",test_species_root},
+        {"rescue",test_rescue}, {"rescue evidence",test_rescue_evidence}, {"partition",test_partition}, {"species root",test_species_root},
         {"animals",test_animals}, {"yeasts",test_yeast_ohnologs},
         {"tiny sets",test_tiny_sets}, {"speed",test_speed}};
     for (auto [name,run] : tests) if (argc < 2 || std::strstr(name,argv[1])) {

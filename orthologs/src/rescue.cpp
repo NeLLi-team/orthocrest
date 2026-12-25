@@ -7,7 +7,7 @@
 namespace orthocrest {
 namespace s25 {
 namespace {
-constexpr double kLambda = 0.267, kUngappedLambda = 0.3176;  // per BLOSUM62 score unit
+constexpr double kUngappedLambda = 0.3176;  // per BLOSUM62 score unit
 constexpr uint8_t kGap = 255;
 constexpr int kBandMargin = 32;                 // columns around a known alignment path
 constexpr int64_t kMaxTraceCells = 16000000;    // larger alignments keep only stage 1 evidence
@@ -37,7 +37,8 @@ struct alignas(16) Origin { uint8_t lane[16]; };
 // Only cells with column minus residue inside the band count. Every cell stores in 4 bits where
 // its score came from. Bits 0-1: 0 start, 1 match, 2 residue without a column, 3 column without a
 // residue. Bits 2 and 3: such a gap continues. Two neighboring cells share one byte.
-void align_lanes(const Dataset& ds, std::span<const uint32_t> ids, Band band, std::span<const std::array<int8_t,32>> table, ProfileHit** out) {
+void align_lanes(const Dataset& ds, std::span<const uint32_t> ids, Band band, const Profile& prof,
+                 std::span<const std::array<int8_t,32>> table, ProfileHit** out) {
     const int64_t P = int64_t(table.size());
     int64_t longest = 0;
     for (auto id : ids) longest = std::max<int64_t>(longest,ds.proteins[id].length);
@@ -49,7 +50,7 @@ void align_lanes(const Dataset& ds, std::span<const uint32_t> ids, Band band, st
     const __m256i zero = _mm256_setzero_si256(), open = _mm256_set1_epi16(GAP_OPEN+GAP_EXT), extend = _mm256_set1_epi16(GAP_EXT);
     state.assign(size_t(2*P),{zero});
     Cells *score = state.data(), *skip = score+P;  // of the previous residue
-    __m256i top = zero, end = zero;                // best score and its column
+    __m256i top = zero, end = zero, end_high = zero;  // best score and its 32-bit column
     std::array<int64_t,16> last{};                 // residue with the best score
     for (int64_t i = 0; i < longest; ++i) {
         const int64_t first = from_column(i), stop = std::min(P,i+band.high+1);
@@ -80,7 +81,9 @@ void align_lanes(const Dataset& ds, std::span<const uint32_t> ids, Band band, st
             from = _mm256_andnot_si256(_mm256_cmpeq_epi16(left,zero),from);
             from = _mm256_or_si256(from,_mm256_and_si256(_mm256_cmpgt_epi16(old_skip,new_skip),_mm256_set1_epi16(4)));
             from = _mm256_or_si256(from,_mm256_and_si256(_mm256_cmpgt_epi16(old_gap,new_gap),_mm256_set1_epi16(8)));
-            end = _mm256_blendv_epi8(end,column,_mm256_cmpgt_epi16(left,top));
+            const auto better = _mm256_cmpgt_epi16(left,top);
+            end = _mm256_blendv_epi8(end,column,better);
+            if (P > 65536) end_high = _mm256_blendv_epi8(end_high,_mm256_set1_epi16(int16_t(k>>16)),better);
             top = _mm256_max_epi16(top,left);
             column = _mm256_add_epi16(column,_mm256_set1_epi16(1));
             if ((k-first)&1) {
@@ -93,14 +96,21 @@ void align_lanes(const Dataset& ds, std::span<const uint32_t> ids, Band band, st
         for (int m = _mm_movemask_epi8(_mm_packs_epi16(_mm256_castsi256_si128(rise),_mm256_extracti128_si256(rise,1))); m; m &= m-1)
             last[size_t(std::countr_zero(unsigned(m)))] = i;
     }
-    alignas(32) std::array<int16_t,16> best, at;
+    alignas(32) std::array<uint16_t,16> best, at, high;
     _mm256_store_si256(reinterpret_cast<__m256i*>(best.data()),top);
     _mm256_store_si256(reinterpret_cast<__m256i*>(at.data()),end);
-    for (size_t l = 0; l < ids.size(); ++l) if (best[l] > 0 && best[l] < INT16_MAX) {
+    _mm256_store_si256(reinterpret_cast<__m256i*>(high.data()),end_high);
+    for (size_t l = 0; l < ids.size(); ++l) if (best[l] > 0) {
         auto& hit = *out[l];
+        if (best[l] == INT16_MAX) {
+            // Replay a saturated lane with the wide-score fallback within the trace budget.
+            if (P*ds.proteins[ids[l]].length <= kMaxTraceCells)
+                hit = align_seq_to_profile(ds,ids[l],prof,ds.total_residues,true);
+            continue;
+        }
         hit.score = best[l];
         hit.prof_to_seq.assign(size_t(P),-1);
-        int64_t i = last[l], k = at[l];
+        int64_t i = last[l], k = (int64_t(high[l])<<16)+at[l];
         hit.seq_end = uint32_t(i)+1;
         hit.prof_end = uint32_t(k)+1;
         for (int kind = 1; i >= 0 && k >= from_column(i) && k <= i+band.high;) {  // 1 in the alignment, 2 or 3 inside a gap
@@ -167,7 +177,7 @@ std::vector<ProfileHit> align_to_profile(const Context& c, std::span<const uint3
         b.longest = longest;
     }
     #pragma omp parallel for schedule(dynamic) num_threads(c.threads) if(batches.size() > 4 && !omp_in_parallel())
-    for (size_t b = 0; b < batches.size(); ++b) align_lanes(c.ds,batches[b].ids,batches[b].band,table,batches[b].hits.data());
+    for (size_t b = 0; b < batches.size(); ++b) align_lanes(c.ds,batches[b].ids,batches[b].band,prof,table,batches[b].hits.data());
 #else
     #pragma omp parallel for schedule(dynamic) num_threads(c.threads) if(order.size() > 4 && !omp_in_parallel())
     for (size_t k = 0; k < order.size(); ++k)
@@ -419,7 +429,7 @@ std::vector<Candidate> search_profiles(const Context& c, const std::vector<Profi
 
 // Attach small groups to larger ones. Every decision uses the partition from stage 4, so an
 // attached protein never attracts another one.
-void rescue(const Context& c, const Calibration& cal, Partition& part) {
+void rescue(const Context& c, const Calibration& cal, const Graph& graph, Partition& part) {
     double clock = seconds();
     auto& label = part.group;
     if (label.empty()) return;
@@ -463,13 +473,27 @@ void rescue(const Context& c, const Calibration& cal, Partition& part) {
         const auto& best = found[i];
         if (i && found[i-1].rank == best.rank) continue;
         const int second = i+1 < found.size() && found[i+1].rank == best.rank ? found[i+1].score : 0;
-        if (best.score-second < kLead) continue;
-        // A fragment covers only a small part of the profile.
-        if (best.columns < 0.15 || BinWeights(c,best.rank).share(best.covered) < 0.4) continue;
-        // A gene tree that held both already judged this protein against its paralogs in the group.
+        if (best.score-second < kLead || graph.vetoed(best.rank,best.covered)) continue;
+        // A short profile match is persuasive only if it explains nearly the whole fragment.
+        const double coverage = BinWeights(c,best.rank).share(best.covered);
+        if (coverage < 0.50 || best.columns < 0.15 || (best.columns < 0.50 && coverage < 0.80)) continue;
+        const bool complete = coverage >= 0.80 && best.columns >= 0.80;
+        if (!complete && (best.score-second < 0.05*best.score ||
+            compute_evalue(best.score,profiles[best.target].length,c.ds.total_residues) > 1e-5f)) continue;
+        // Respect a tree that already separated the copies. Where there is direct evidence,
+        // judge age at the established member's rate. Only whole matches can stand alone.
         const auto& to = group[targets[best.target]];
-        const bool paralogs = std::any_of(to.begin(),to.end(),[&](uint32_t m) { return c.species(m) == c.species(best.rank); });
-        if (!paralogs || part.unit[best.rank] != part.unit[to[0]]) choice[best.rank] = targets[best.target];
+        const bool judged = part.unit[best.rank] == part.unit[to.front()];
+        bool present = false, direct = false, young = false;
+        for (auto m : to) if (c.species(m) == c.species(best.rank)) {
+            present = true;
+            if (judged) break;
+            const auto e = c.between(best.rank,m);
+            if (e == kNone || !c.significant(e)) continue;
+            direct = true;
+            if (cal.log_odds(c,e,cal.rho[m]) <= 0) { young = true; break; }
+        }
+        if (!present || (!judged && (direct ? young : complete))) choice[best.rank] = targets[best.target];
     }
     // A group moves only as a whole, and only to a group that stays where it is.
     std::vector<uint32_t> move(group.size());
@@ -492,7 +516,7 @@ std::vector<uint32_t> infer_orthogroups(const Dataset& ds, const std::vector<Aln
     const auto graph = build_graph(c,cal);
     report("stage3",clock);
     auto part = resolve_groups(c,cal,graph);
-    rescue(c,cal,part);
+    rescue(c,cal,graph,part);
     // Copies follow their representative. Empty sequences carry no evidence and stay alone.
     std::vector<uint32_t> out, id(part.group.size(),kNone);
     uint32_t groups = 0;

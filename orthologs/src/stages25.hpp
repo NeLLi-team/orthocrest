@@ -3,6 +3,7 @@
 #include "common.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <map>
 #include <numeric>
@@ -149,6 +150,9 @@ struct Graph {
     std::vector<Link> links;     // admitted edges between ranks
     std::vector<float> cov;      // weighted coverage factor per alignment
     std::vector<uint64_t> veto;  // bins of each rank whose hits the bridge test rejected
+    bool vetoed(uint32_t rank, uint64_t mask) const {
+        return 2*std::popcount(mask&veto[rank]) > std::popcount(mask);
+    }
 };
 Graph build_graph(const Context& c, const Calibration& cal);
 
@@ -217,7 +221,7 @@ std::vector<ProfileHit> align_to_profile(const Context& c, std::span<const uint3
 // Rows aligned to one member; keeps the columns that at least half of the members occupy.
 // `bands` receives the position of every member on these columns.
 Profile build_profile(const Context& c, std::span<const uint32_t> members, uint32_t center, std::vector<Band>* bands);
-void rescue(const Context& c, const Calibration& cal, Partition& part);
+void rescue(const Context& c, const Calibration& cal, const Graph& graph, Partition& part);
 
 inline double quantile(std::vector<double>& v, double p) {
     double at = p*double(v.size()-1);

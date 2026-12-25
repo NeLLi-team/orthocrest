@@ -1,106 +1,78 @@
 # OrthoCrest notes
 
-OrthoCrest reads one proteome per species and assigns every protein to one orthogroup. An orthogroup holds the proteins that descend from a single gene in the common ancestor of all input species. The program is C++23 with OpenMP and uses no external libraries.
+OrthoCrest assigns each protein to one orthogroup. An orthogroup contains descendants of one gene in the common ancestor of the input species. A duplication before that ancestor separates groups. A duplication after it can leave several copies in one group.
 
-Two agents built it as a team. `gpt-6.3-astra:max` wrote the input, alignment and search code (`io.cpp`, `align.cpp`, `search.cpp`). `claude-opus-5-6:max` wrote the calibration, graph, tree and rescue stages, the command line and these notes (`stages25.hpp`, `calibrate.cpp`, `graph.cpp`, `tree_dp.cpp`, `rescue.cpp`, `main.cpp`). Both sides share the interface in `common.hpp`.
+The original team split the C++23 implementation between `gpt-6.3-astra:max` (input, alignment and search) and `claude-opus-5-6:max` (calibration, graph, trees, rescue and command line). The stages share the types in `common.hpp`.
 
 ## Algorithm
 
-The central idea is to place every duplication relative to the common ancestor of all species, called the root below. Two copies that split before the root belong to different orthogroups. Two copies that split after it belong together. OrthoCrest estimates this order from protein distances, gene trees and the species that each branch contains, and then chooses the cuts that maximize the expected weighted pair F1.
+### Stage 1. Protein search
 
-### Stage 1: search
+Within each species, identical sequences share a representative. The reader masks windows of 12 residues with entropy below 2.2 bits for seeding. It calculates a composition correction from up to 20 neighbors on each side of each residue.
 
-1. Identical sequences within a species share one representative. All later stages work on representatives, and the copies return in the output.
-2. Residues in windows of 12 with less than 2.2 bits of entropy are marked as low complexity. A local composition correction compares each residue with the 20 residues on either side.
-3. If the all-against-all comparison needs at most 10^12 matrix cells, every pair is aligned. Otherwise two spaced seed patterns over a 12-letter reduced alphabet propose pairs. An ungapped extension ranks them, and each protein keeps its best 12 candidates in every other species and its best 40 in its own species.
-4. Candidates get a local alignment with the BLOSUM62 matrix and affine gaps, where a gap of length k costs 11 + k. In seeded mode, one extra round also aligns the neighbors of strong neighbors.
-5. The E-value of score S is `0.041 * m * N * exp(-0.267 * S)` for a protein of length m and a target species with N residues. The larger value of both directions counts. The distance is `d = -ln((S_raw + 0.52 L) / (S_self + 0.52 L))`, where `S_raw` is the score without composition correction, L is the number of aligned pairs and `S_self` is the mean self score of the two aligned regions.
+For at most 10^12 pairwise matrix cells, the search considers every pair of representatives. On AVX2 processors a 32-lane score screen sends passing and saturated pairs to full local alignment. The exact kernel stripes columns across 16 lanes and falls back to wider arithmetic on score saturation.
 
-### Stage 2: calibration (`calibrate.cpp`)
+Larger inputs use two spaced seeds on a 12-letter alphabet. The first samples positions 0, 2, 3, 6, 9 and 11. Proteins with fewer than three strong proposals (merit at least 75) get a second pass against each other at positions 0, 1, 5, 8 and 11. Flanking matches and ungapped extensions rank candidates. Each endpoint can propose up to 18 partners per other species and 56 in its own. The union is scored once per pair. Separate anchors can widen the alignment band across an insertion. A traceback near the edge triggers a wider band, up to 192 residues on either side.
 
-- **Length model.** For every species pair, a robust regression fits ln score against ln length on mutual best hits with at least 70% coverage. Pairs with few hits shrink toward the pooled fit with weight 50 / (n + 50). Dividing a score by the fitted value gives a normalized score, capped at 1.5.
-- **Species distances.** Cliques of mutual best hits give one distance per species pair after a median polish, which removes the rate of each clique. With fewer than 10 cliques, the median distance of mutual best hits is used. A species pair without such hits gets the length of the shortest path through other species.
-- **Species tree.** Neighbor joining builds the tree. The first root is the position with the smallest variance of root-to-tip distances. `D_root` is the mean distance between species on opposite sides of the root.
-- **Relative rate.** The rate `rho` of a protein is the 0.40 quantile of its best-hit distances divided by the matching species distances, limited to 0.25 to 4.
-- **Relative age.** The age of a pair is `a = d / (D_root * max(rho_x, rho_y))`. An age of 1 means that the pair split at the root. The log-odds that the split predates the root is `Lam = (max(0, ln a)^2 - max(0, ln 1.5 - ln a)^2) / (2 * sigma^2)`. The variance `sigma^2` adds the sampling noise of the alignment to the rate variance `sigma_rate^2`.
+A final pass follows hits with E at most 1e-5 for two hops. When a species is missing, it also tries three hops through the top three neighbors on each of the first two steps. Each query proposes at most 16 extra pairs, with missing species first.
 
-### Stage 3: orthology graph (`graph.cpp`)
+The local score uses BLOSUM62, composition correction and a gap cost of `11 + length`. For score S, query length m and target species size N in residues, `E = 0.041 m N exp(-0.267 S)`. The larger directional E must be at most 10 and S at least 22. Distance is the negative logarithm of `(raw score + 0.52 L) / (mean self score + 0.52 L)`, clipped to the ratio range [0.0001, 1]. L counts aligned residue pairs.
 
-- Each protein is divided into 64 bins. Bins that many alignments cover count less, so a common domain contributes little to coverage. The graph and the merging of drafts use only **covered** hits, which have `E <= 1e-3` and a weighted coverage above 0.20 on both proteins.
-- A hit is **near-best** if its score is within `1.3 * sqrt(8 L)` of the best hit in that species. An **ortholog** edge links two proteins that are near-best hits of each other, with `Lam <= 2`. A **co-ortholog** edge links a protein to a near-best hit that is the ortholog of its young paralog (`Lam <= 0`). A **paralog** edge links two proteins of one species with a weighted coverage of at least 0.35 and `Lam <= 0` that share an ortholog or have `Lam <= -0.3`.
-- The weight of an edge is the product of its normalized score, a coverage factor and the probability `1 / (1 + exp(Lam))` that the pair split after the root. The coverage factor rises from 0 at a weighted coverage of 0.20 to 1 at 0.50.
-- The **bridge test** sorts all covered hits of a protein by the region that they align to. Two regions belong together if they overlap by at least 30% or if any of their partners align to each other. The region with the largest aligned weight of graph edges stays, and hits in all other regions are rejected. This keeps a fused protein `AB` from joining family `A` to family `B`, and it keeps a common domain from joining unrelated families.
+### Stage 2. Species distances and rooting
 
-### Stage 4: gene trees and cuts (`tree_dp.cpp`)
+Mutual best hits with E at most 0.001 and coverage of at least 45 of 64 bins on both proteins anchor a robust fit of log score against log length. Each species pair borrows weight `50 / (n + 50)` from a pooled fit. Normalized scores are capped at 1.5.
 
-1. **Drafts.** A sparse flow clustering splits every connected component. Inflation is 1.5 and each column keeps its 96 largest entries.
-2. **Tree units.** Drafts merge when the mean probability of a split after the root is at least 0.15 over their ten best cross alignments. Alignments in regions that the bridge test rejected do not count. Paralogs of one species with a mean age of at most 0.5 form one leaf. A unit holds at most 1,500 leaves.
-3. **Gene trees.** All members align to a central member, then to a position-specific profile of the columns that at least half of them occupy. Distances come from shared columns and are rescaled to agree with the stage 1 distances. Neighbor joining with variance weights builds the tree. Pairs with too few shared columns keep their stage 1 distance, and pairs that also lack a significant alignment count as at least `2 D_root` apart. A jackknife over 16 column blocks gives each internal edge its length divided by its standard error, `z`, and the probability `err = max(0.01, Phi(-z))` that the edge is wrong. An edge that the blocks do not change keeps `err = 0.5`.
-4. **Species root.** For every root candidate with at most four times the smallest root-to-tip variance, the leaves get the color of their root side. The minimum number of color changes on a gene tree equals the number of lineages that existed at the root when no lineage lost a whole side. The chosen root minimizes `ln((V + 1) / (O + 2)) + ln(Var / Var_min)`, where V counts extra lineages and O counts trees with at least two leaves of each color. `Var` is the root-to-tip variance plus `1e-4 * D_root^2`, so no root counts as certain. The rate spread `sigma_rate` and the loss probability `q` are then estimated again with shrinkage toward 0.20 and 0.15, and `sigma_rate` never falls below 0.20. With two species there is only one possible root, and these values keep their defaults.
-5. **Root and cuts.** An exact dynamic program over all directed edges finds the tree root and the set of cuts with the lowest total cost. For every directed edge it stores the best cost when all groups below are closed, and when one group stays open and holds species of side 1, side 2 or both.
+Median polish separates family rates from species distances in cliques of mutual best hits. Sparse pairs use the median direct distance, then a shortest path or a common fallback for disconnected species. A protein's relative rate is the 40th percentile of its best-hit distances divided by the corresponding species distances, bounded to [0.25, 4].
 
-The total cost has three parts.
+A gamma model of variation among sites straightens species distances by `1.2 expm1(d / 1.2)` before variance-weighted neighbor joining. Two paralogs with distinct mutual best hits in another species can serve as outgroups for each other. The four sequences estimate the position of the species split along their path. A midpoint prior carries the weight of four observations. Each possible root edge gets a score from the weighted deviations of those positions and a prior on tree shape. Root-to-tip lengths return to the observed distance scale through the inverse gamma transform.
 
-**Clock.** Each node adds `ln(h1 / h2)^2 / (2 * sigma^2)` for its mean heights `h1` and `h2` above the leaves of its two parts. Heights below 0.02 count as 0.02. This term favors tree roots that agree with a molecular clock.
+For graph construction, pair age is distance divided by the sum of the two root-to-tip lengths and by the faster protein's relative rate. Log odds of a pre-root split account for rate variation and sampling noise. A positive value favors separation.
 
-**Join.** The age of a node is `2 * min(h1, h2) / (rho * D_root)`, where `rho` is the smaller median rate of its two parts. Keeping two parts of l and r proteins in one group adds the `Lam` of this age, bounded to -1.5 to 1.5, plus the log ratio of two pattern probabilities, plus `ln(F / (2 - F) * W(l, r))`. The table gives the pattern probabilities. A lineage survives on one given side with probability `s = q / (1 + q)` and on both sides with probability `t = (1 - q) / (1 + q)`.
+### Stage 3. Orthology graph
 
-| Root sides in the two parts | Split before the root | Split after the root |
-| --- | --- | --- |
-| side 1 and side 2 | `2 s^2` | 0.5 |
-| the same single side | `s^2` | 0.25 |
-| one part holds both sides | `2 s t` | `sqrt(err)` of that part |
-| both parts hold both sides | `t^2` | product of both `sqrt(err)` |
-| if they have a side in common: shared species / none | times 0.9 / 0.1 | times 0.1 / 0.9 |
+Each protein has 64 bins. Bins hit more often than the median occupied bin get less weight. Significant alignments need more than 20% weighted coverage on both proteins. Their coverage factor rises linearly to one at 50%.
 
-The weight `W(l, r) = max(1, (l + r - 1) * (t(l) + t(r)))` with `t(n) = 1 / (n - 1)` and `t(1) = 0` follows from the scoring rule. A wrong fusion of families with l and r members adds l * r false pairs that count `1 / (l - 1)` and `1 / (r - 1)`, while a correct join adds pairs that count `1 / (l + r - 1)`. The target F is 0.895.
+A near-best hit is within `1.3 sqrt(8 L)` score units of the best in that species. Reciprocal near-best hits with log odds at most 2 form ortholog edges. Young paralogs can supply co-ortholog edges. Within a species, edges require at least 35% weighted coverage, nonpositive log odds and either a shared ortholog or log odds at most -0.3. Edge weight combines normalized score, coverage factor and estimated probability of divergence after the root.
 
-**Misplaced part.** Closing one part of a node while the other part continues adds `-ln(0.1 * err)`. The tree must then have placed the closed part wrongly.
+The bridge test groups hits by overlapping regions. It keeps the bundle with the most support from graph edges and accepts other bundles with sufficient overlap or a significant link between their partners. It records the exclusive bins of rejected regions for later use.
 
-### Stage 5: rescue (`rescue.cpp`)
+### Stage 4. Tree units and posterior decisions
 
-Proteins in groups of one or two get one chance to join a larger group with several species. Up to five candidate groups come from alignments with `E <= 10`. The protein aligns to the profile of each group and joins the best one if all conditions hold:
+1. Sparse flow clustering starts at inflation 1.8 and keeps up to 96 entries per column. Within each draft, same-species copies of mean relative age at most 0.5 form one leaf by average linkage. Drafts above 1,500 leaves split again.
+2. Draft pairs use up to ten cross hits with the highest post-root probabilities. A hit mostly in rejected bins at either end cannot link drafts. Average linkage requires a mean of at least 0.65 and caps newly merged units at 50 leaves. Sharing a unit lets the tree compare the drafts. It does not commit them to one group.
+3. For units of at least four leaves, members align to a central sequence and then to a profile of columns occupied by at least half the members. Shared-column distances are scaled to match direct hits. Direct distances fill gaps. Pairs lacking both kinds of evidence receive the widest distance in the unit, at least twice the mean distance across the species root. Variance-weighted neighbor joining builds the gene tree.
+4. Up to three species roots within 1.5 score units of the best get separate models. Clean root splits estimate typical age and rate spread. Repeated cuts and expectation maximization estimate branch loss, duplication and the frequency of older paralogs. Copy counts saturate at seven.
+5. A dynamic program tries every distinct gene-tree root edge. For each directed subtree it keeps a closed solution and one candidate group that can continue across the edge. This pruning approximates the posterior search. Costs combine split age, unequal evolutionary rates, species overlap, edge support and copy-number likelihood. The latter carries weight 0.35. Joining groups of sizes l and r adds `ln(max(1, (l+r-1)(t(l)+t(r))))`, where `t(1)=0` and `t(n)=1/(n-1)` otherwise.
+6. Units of 4 to 200 leaves get 32 additional trees from half-samples of columns. Every fourth replicate favors noisy direct distances where available. Replicates use roots in proportion to `exp(-score gap)`. The full tree under the best root counts twice. Average linkage joins leaves at mean co-assignment of at least 0.45. Other units use only the full tree under the best root.
 
-- the profile E-value is at most 1e-5 and the weighted coverage is at least 0.50;
-- the best group leads the second by at least 8 bits and 5% of the score;
-- the group has no protein of the same species, or it has one that aligns with `Lam <= 0` at that member's own rate, and no gene tree has already separated the two.
+### Stage 5. Profile rescue
 
-All decisions use the partition from stage 4, so an attached protein cannot attract another one. Two proteins that form a pair move only together, and only into a group that itself stays in place.
+Each group spanning multiple species supplies a profile of up to 24 evenly spaced representatives. A single-species group of up to eight representatives or a two-species pair can move to a strictly larger target. Five-position words seed ungapped extensions. Up to ten eligible profiles per query receive banded, composition-adjusted local alignments.
+
+The search retains profiles with E at most 0.1. The winner needs a lead of at least 52 score units (about 20 bits). A match mostly in bins rejected by the bridge test cannot move the query. It must cover at least 50% of the weighted query and 15% of the profile. Below 50% profile coverage, it must explain at least 80% of the query to qualify as a fragment. A match covering less than 80% of either partner also needs E at most 1e-5 and a lead of at least 5% of its score.
+
+If the target already contains the query species, a tree that separated the copies blocks the move. Across trees, at least one significant hit to a member of that species must have nonpositive pre-root log odds at that member's rate. In the absence of any significant hit to that species, only a match covering at least 80% of both partners can qualify. Each source group must agree on one destination. Decisions use the frozen Stage 4 groups, and a destination that moves cannot receive another group.
 
 ## Workflow
 
-Build and run from the directory of this file:
+Run from the repository root with a C++23 compiler and OpenMP. The build targets the host processor.
 
 ```bash
-bash build.sh
-bash run.sh proteomes.tar groups.tsv 16
+bash orthologs/build.sh
+bash orthologs/run.sh proteomes.tar groups.tsv 16
 ```
 
-`build.sh` needs a C++23 compiler with OpenMP. It uses `CXX` if set, and `g++` otherwise. The binary targets the processor of the build machine.
+The uncompressed tar archive contains one `.faa` file per species. Use a globally unique first word after each `>`. Output has one tab-separated group ID and protein name per line. Groups start at `OG000001` in order of their smallest protein name. Names sort within each group. Copies return to their representative's group and empty sequences stay separate. Timings and root estimates go to standard error.
 
-**Input.** A tar archive with one `.faa` file per species. The first word after `>` names the protein. Names must be unique across all files.
-
-**Output.** One line per protein, `group_id<TAB>protein_name`, sorted by both columns. Groups are named `OG000001`, `OG000002` and so on in the order of their smallest protein name. Every input protein appears once, including identical copies and empty sequences. Timings go to standard error. The exit code is 0 on success, 1 for input or output errors and 2 for wrong arguments.
-
-| Step | File | Result |
-| --- | --- | --- |
-| Read proteomes, mark low complexity | `io.cpp` | sequences and representatives |
-| Stage 1 | `search.cpp`, `align.cpp` | scored alignments |
-| Stage 2 | `calibrate.cpp` | length model, species tree, rates |
-| Stage 3 | `graph.cpp` | orthology graph |
-| Stage 4 | `tree_dp.cpp` | gene trees and groups |
-| Stage 5 | `rescue.cpp` | final groups |
-| Write table | `main.cpp` | output file |
-
-The output does not depend on the number of threads. Ties are broken by protein order, and parallel loops write to separate slots.
-
-Run the tests of stages 2 to 5 from the repository root. They replace the alignment kernels with small reference versions, so they do not need stage 1:
+The tests use the production alignment code. The second executable accepts part of a test name to select a subset. Running it without arguments includes a large simulated speed test.
 
 ```bash
-mkdir -p orthologs/build
-g++ -std=c++23 -O2 -march=native -fopenmp -fno-fast-math -Wall -Wextra -Iorthologs/src \
-  tests/test_stage2_5.cpp orthologs/src/{calibrate,graph,tree_dp,rescue}.cpp -o orthologs/build/test_stage2_5
-./orthologs/build/test_stage2_5
+flags=(-std=c++23 -O3 -march=native -fopenmp -fno-fast-math -Wall -Wextra -Iorthologs/src)
+search=(orthologs/src/{io,align,search}.cpp)
+g++ "${flags[@]}" tests/test_stage1.cpp "${search[@]}" -o tests/test_stage1
+g++ "${flags[@]}" tests/test_stage2_5.cpp "${search[@]}" orthologs/src/{calibrate,graph,tree_dp,rescue}.cpp -o tests/test_stage2_5
+tests/test_stage1
+tests/test_stage2_5
 ```
 
 ## References
@@ -126,51 +98,21 @@ g++ -std=c++23 -O2 -march=native -fopenmp -fno-fast-math -Wall -Wextra -Iortholo
 
 ## Development results
 
-All numbers come from simulated proteomes with known orthogroups. No reference orthogroups of real species were read during the development of stages 2 to 5, and accuracy on real proteomes has not been measured.
+The recorded v2 self-test at commit `ffd4124` reports quality 85.0 across six datasets in 77.1 seconds. Weighted pair F1 ranged from 0.705 to 0.994. These measurements apply to that build. The repository tests use simulated families with known membership to isolate the effects of tree cuts, rescue and thread count.
 
-The simulator evolves protein families along a species tree with substitutions, insertions and deletions, and unequal rates across sites, families and branches. It adds duplications before and after the root, gene losses, fragments (6% of proteins), shared domains (15% of families), fused genes (2%) and proteins without relatives (6%). The `animal` tree is fixed and has 12 species, short branches next to the root, two fast lineages and two whole-genome duplications. All other trees are random.
+On the 15,251 simulated animal proteins in `tests/test_stage2_5.cpp` (800 families, seed 1), rescue recovered pairs and introduced false joins. The revised checks recovered some of the lost precision at a cost in recall. These are weighted pair scores on one simulation.
 
-Constants were chosen on 27 simulated sets, which average an F1 of 0.901. The final code was then scored once on 20 new sets, two per row below. Another 20 sets that were also not used for any choice gave 0.905, so means over this many sets vary by about 0.01. F1, precision and recall are the weighted pair values, in which each true family with n members divides its pair counts by n - 1. The column "exact" gives the share of true families that were recovered without any error. "Divergence" is the median number of replacement events per site from root to tip. An event can also keep the residue.
+| Partition | Precision | Recall | F1 |
+| --- | --- | --- | --- |
+| v2 before rescue | 0.893 | 0.805 | 0.8468 |
+| v2 after rescue | 0.855 | 0.835 | 0.8451 |
+| Revised rescue | 0.869 | 0.825 | 0.8469 |
 
-| Set | Species | Divergence | F1 | Precision | Recall | Exact |
-| --- | --- | --- | --- | --- | --- | --- |
-| animal | 12 | 0.42 | 0.897 | 0.899 | 0.894 | 0.69 |
-| random, 8 species | 8 | 0.42 | 0.947 | 0.964 | 0.930 | 0.84 |
-| random, 12 species | 12 | 0.42 | 0.954 | 0.971 | 0.938 | 0.84 |
-| random, 16 species | 16 | 0.42 | 0.933 | 0.975 | 0.895 | 0.72 |
-| slow, regular rates | 10 | 0.30 | 0.965 | 0.979 | 0.951 | 0.89 |
-| fast | 8 | 0.70 | 0.945 | 0.957 | 0.933 | 0.83 |
-| close relatives | 8 | 0.05 | 0.898 | 0.905 | 0.890 | 0.77 |
-| strains | 6 | 0.015 | 0.855 | 0.861 | 0.848 | 0.72 |
-| three species | 3 | 0.42 | 0.883 | 0.857 | 0.910 | 0.83 |
-| two species | 2 | 0.42 | 0.887 | 0.856 | 0.921 | 0.85 |
-| mean | | | 0.916 | 0.922 | 0.911 | 0.80 |
-
-Changing one element at a time gives these means on the same 20 sets. The bottom row is the first complete version. It lacked the evidence from shared species, the bound on `Lam` and the clock term below the tree root, and its bridge test and rescue rule were weaker.
-
-| Variant | Mean F1 |
-| --- | --- |
-| final code | 0.916 |
-| without evidence from shared species | 0.855 |
-| without the bridge test | 0.870 |
-| bridge test on graph edges only | 0.892 |
-| without the bound on `Lam` in the join cost | 0.890 |
-| without rescue | 0.912 |
-| without the clock term below the tree root | 0.913 |
-| first complete version | 0.746 |
-
-The gain from the bridge test depends on how often unrelated families share a domain, which the simulator sets to 15% of families.
-
-The unit tests make 1,272 checks and all pass. They include exact recovery of additive trees (largest path error 6.4e-14 over 400 trees) and agreement of the dynamic program with full enumeration of all roots and cuts on 252 trees with up to 8 leaves (largest cost difference 4.1e-13). They also compare the leaf clades with plain average linkage on 100 random families. Fourteen deliberate one-line faults in the source each made the tests fail.
-
-A simulated set of 45,238 proteins from 12 species took 13 s with 16 threads and 1.2 GB of memory on a shared 64-core machine, and 26 s while other jobs used more of it. Its F1 was 0.912. Outputs for 1, 4 and 16 threads were identical byte for byte on four sets.
+For the two simulated yeast sets with older paralog probabilities of 0.1 and 0.4, F1 changed from 0.9835 to 0.9831 and from 0.8945 to 0.8945, respectively. The revised build has no new benchmark score.
 
 ## Limits
 
-- **Species root.** The root was right in 39 of 59 simulated runs with three or more species. It was wrong in all eight runs with the animal tree, where the branches next to the root are short. Using the true root raised the F1 of those runs from 0.916 to 0.929.
-- **Few species.** With two or three species, lost genes can make old paralogs look like orthologs. Precision is lowest there and among strains.
-- **Close relatives.** Strains differ by few substitutions, so distances and trees carry little information.
-- **One group per protein.** A fused protein joins only the family with the larger share of aligned residues. The program does not split proteins into domains.
-- **Large families.** Units stop at 1,500 leaves. Flow clustering divides larger families before any tree is built, and two orthologous parts can end up in different units.
-- **Long proteins.** Alignments above 64 million matrix cells are not repeated for the profiles. Such proteins keep their stage 1 distances.
-- **Scoring target.** The join threshold assumes that small and large families are weighted by 1 / (n - 1). Another score would need another threshold.
+- Missing genes and uneven rates can obscure the species root. Only three root models can contribute to a vote. Very small and very large units use one model.
+- A short match can represent a fragment or a shared domain. One protein can join only one group. The bridge test cannot separate domains that overlap extensively.
+- Seed quotas can miss distant relatives. Profile passes skip bands estimated above 16 million cells. A saturated profile score gets an exact retry only if the full matrix fits that budget. The 1,500-leaf draft limit can separate members of an expanded family.
+- The join cost assumes family pair counts weighted by the reciprocal of family size minus one. Vote shares measure agreement among sampled trees and are not calibrated probabilities of orthology.
