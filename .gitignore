@@ -1,0 +1,9 @@
+orthologs/bin/
+orthologs/build/
+orthologs/target/
+*.o
+*.a
+*.so
+__pycache__/
+.pytest_cache/
+*.tmp

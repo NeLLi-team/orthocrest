@@ -1,0 +1,87 @@
+{
+  "schema_version": 2,
+  "catalog_key": "orthologs/agent/orthocrest",
+  "tool_path": "orthologs",
+  "artifact_sha256": "a37c8996255c78c9c13e37e051a9fa0e2a67398428da9b66ea42a28380931bf6",
+  "builders": [
+    {
+      "model": "gpt-6.3-astra",
+      "effort": "max"
+    },
+    {
+      "model": "claude-opus-5-6",
+      "effort": "max"
+    }
+  ],
+  "harness": {
+    "name": "codex-cli+claude-code",
+    "version": "0.179.0+2.1.358"
+  },
+  "development": {
+    "budget_s": 14400,
+    "used_s": 9000,
+    "network": "none",
+    "data": "synthetic simulated proteomes and public dev/mini I/O check"
+  },
+  "license": "MIT",
+  "device": "cpu",
+  "upstream": null,
+  "summary": "Adaptive AVX2 local alignment, abundance-weighted domain bridge filtering, Markov flow, Fitch species-root refinement, exact joint root-and-cut gene-tree DP, and frozen profile rescue",
+  "self_test": {
+    "nbb_commit": "0aea76627c79e84dc0b2b79fdaf2eb5a040cf365",
+    "checked_at": "2026-12-25T10:05:40+00:00",
+    "resource_class": "16c-128g@local",
+    "cpu_model": "AMD Ryzen Threadripper PRO 5975WX 32-Cores",
+    "enforced": true,
+    "artifact_sha256": "a37c8996255c78c9c13e37e051a9fa0e2a67398428da9b66ea42a28380931bf6",
+    "data_manifests": {
+      "orthologs": "29c064d72a71216f9d086bd184928deb2485fb5e8c93a4046250264a839bd750"
+    },
+    "quality": 82.13077576096006,
+    "configuration_exclusions": [],
+    "datasets": {
+      "ygob-conserved": {
+        "status": "ok",
+        "metric_key": "weighted_pair_f1",
+        "metric": 0.9912575655682582,
+        "wall_s": 8.004,
+        "peak_gb": 1.2539100646972656
+      },
+      "qfo-vgnc-mammals": {
+        "status": "ok",
+        "metric_key": "weighted_pair_f1",
+        "metric": 0.9754204398447607,
+        "wall_s": 4.744,
+        "peak_gb": 1.2145118713378906
+      },
+      "ygob-retention": {
+        "status": "ok",
+        "metric_key": "weighted_pair_f1",
+        "metric": 0.863195266028906,
+        "wall_s": 15.814,
+        "peak_gb": 1.2343101501464844
+      },
+      "qfo-swisstree-vertebrates": {
+        "status": "ok",
+        "metric_key": "weighted_pair_f1",
+        "metric": 0.8934010152284264,
+        "wall_s": 0.887,
+        "peak_gb": 0.38141632080078125
+      },
+      "qfo-treefam-bilateria-v2": {
+        "status": "ok",
+        "metric_key": "weighted_pair_f1",
+        "metric": 0.8566055117748376,
+        "wall_s": 6.865,
+        "peak_gb": 1.3015670776367188
+      },
+      "orthobench-bilateria": {
+        "status": "ok",
+        "metric_key": "weighted_pair_f1",
+        "metric": 0.6750092053929951,
+        "wall_s": 243.744,
+        "peak_gb": 4.291210174560547
+      }
+    }
+  }
+}
